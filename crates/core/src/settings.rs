@@ -616,4 +616,44 @@ mod tests {
         assert!(request.playlist);
         assert_eq!(request.output_dir, PathBuf::from("downloads"));
     }
+    #[test]
+    fn kind_and_downloader_use_lowercase_and_accept_legacy_capitalized() {
+        // 画面が送る表記は小文字。古い大文字表記も読み込める。
+        for (text, kind) in [
+            (r#"{"default_kind": "video"}"#, DownloadKind::Video),
+            (r#"{"default_kind": "audio"}"#, DownloadKind::Audio),
+            (r#"{"default_kind": "Video"}"#, DownloadKind::Video),
+            (r#"{"default_kind": "Audio"}"#, DownloadKind::Audio),
+        ] {
+            let load = parse_settings(text);
+            assert_eq!(load.settings.default_kind, kind, "{text}");
+        }
+        for (text, downloader) in [
+            (
+                r#"{"downloader": "standard"}"#,
+                ExternalDownloader::Standard,
+            ),
+            (r#"{"downloader": "aria2c"}"#, ExternalDownloader::Aria2c),
+            (
+                r#"{"downloader": "suzumebin"}"#,
+                ExternalDownloader::Suzumebin,
+            ),
+            (
+                r#"{"downloader": "Standard"}"#,
+                ExternalDownloader::Standard,
+            ),
+            (r#"{"downloader": "Aria2c"}"#, ExternalDownloader::Aria2c),
+            (
+                r#"{"downloader": "Suzumebin"}"#,
+                ExternalDownloader::Suzumebin,
+            ),
+        ] {
+            let load = parse_settings(text);
+            assert_eq!(load.settings.downloader, downloader, "{text}");
+        }
+        // 保存形式は小文字で固定する。
+        let text = serde_json::to_string(&AppSettings::default()).expect("serialize");
+        assert!(text.contains(r#""default_kind":"video""#), "{text}");
+        assert!(text.contains(r#""downloader":"standard""#), "{text}");
+    }
 }

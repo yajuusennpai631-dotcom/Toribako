@@ -254,7 +254,33 @@ pub struct ReleaseInfo {
     pub apk: Option<UpdateAsset>,
 }
 
+/// 長い16進文字列（SHA-256等）を画面表示向けに短くする。
+fn shorten_long_hex(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, result: &mut String| {
+        if run.len() >= 32 {
+            result.push_str(&run[..8]);
+            result.push('…');
+        } else {
+            result.push_str(run);
+        }
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut result);
+            result.push(c);
+        }
+    }
+    flush(&mut run, &mut result);
+    result
+}
+
 fn clean_summary(text: &str, max_chars: usize) -> Option<String> {
+    let text = &shorten_long_hex(text);
     let cleaned: String = text
         .chars()
         .filter(|c| !c.is_control() || *c == '\n')
@@ -515,5 +541,12 @@ mod tests {
     fn rejects_invalid_tag() {
         assert!(parse_release_json(r#"{"tag_name":"nightly"}"#).is_err());
         assert!(parse_release_json("not json").is_err());
+    }
+    #[test]
+    fn notes_summary_shortens_sha256() {
+        let body = format!("修正しました。SHA-256: {}", "a".repeat(64));
+        let summary = clean_summary(&body, 1000).expect("summary");
+        assert!(!summary.contains(&"a".repeat(64)), "{summary}");
+        assert!(summary.contains("aaaaaaaa…"), "{summary}");
     }
 }

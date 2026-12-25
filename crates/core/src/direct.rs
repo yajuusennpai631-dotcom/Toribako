@@ -1536,17 +1536,42 @@ pub fn download_direct(
             "{file_name} はすでに存在します。上書きしません"
         )));
     }
-    // 同じフォルダ内なので、ハードリンクで「存在したら失敗」を保証してから
-    // .partを消す。renameの上書きを避けるためである。
-    fs::hard_link(&paths.part_path, &paths.final_path)
-        .map_err(|error| DirectError::message(format!("保存先へ移せません: {error}")))?;
-    let _ = fs::remove_file(&paths.part_path);
+    finalize_part_file(&paths.part_path, &paths.final_path)?;
     let _ = fs::remove_file(&paths.state_path);
     Ok(DirectDownloadResult {
         path: paths.final_path,
         bytes,
         sha256,
     })
+}
+
+/// .partを保存先ファイルへ移す。
+///
+/// ハードリンクが使える環境では「存在したら失敗」を保証できるが、
+/// Androidのアプリ専用フォルダではハードリンクが権限エラーになる
+/// 場合がある。その場合は同じフォルダ内のrenameへ、さらに失敗
+/// すればコピー（新規作成のみ）へ切り替える。呼び出し側で保存先が
+/// 存在しないことを確認済みであり、コピーでも上書きはしない。
+fn finalize_part_file(part_path: &Path, final_path: &Path) -> DirectResult<()> {
+    if fs::hard_link(part_path, final_path).is_ok() {
+        let _ = fs::remove_file(part_path);
+        return Ok(());
+    }
+    if fs::rename(part_path, final_path).is_ok() {
+        return Ok(());
+    }
+    let mut source = fs::File::open(part_path)
+        .map_err(|error| DirectError::message(format!("保存先へ移せません: {error}")))?;
+    let mut destination = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(final_path)
+        .map_err(|error| DirectError::message(format!("保存先へ移せません: {error}")))?;
+    std::io::copy(&mut source, &mut destination)
+        .map_err(|error| DirectError::message(format!("保存先へ移せません: {error}")))?;
+    drop(destination);
+    let _ = fs::remove_file(part_path);
+    Ok(())
 }
 
 /// ページ探索の結果。候補URLには署名らしいクエリが含まれることがあるため、
@@ -2634,5 +2659,19 @@ mod tests {
             Some("my movie.mp4".to_owned())
         );
         assert_eq!(suggested_file_name("https://example.com/"), None);
+    }
+    #[test]
+    fn finalize_moves_part_to_final() {
+        let dir =
+            std::env::temp_dir().join(format!("seal-rust-finalize-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let part = dir.join("file.apk.part");
+        let fin = dir.join("file.apk");
+        fs::write(&part, b"apk-bytes").expect("write part");
+        finalize_part_file(&part, &fin).expect("finalize");
+        assert!(!part.exists());
+        assert_eq!(fs::read(&fin).expect("read final"), b"apk-bytes");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1926,8 +1926,8 @@ fn App() -> impl IntoView {
             object.insert(
                 "default_kind".to_owned(),
                 serde_json::json!(match kind {
-                    DownloadKind::Video => "Video",
-                    DownloadKind::Audio => "Audio",
+                    DownloadKind::Video => "video",
+                    DownloadKind::Audio => "audio",
                 }),
             );
             match quality {

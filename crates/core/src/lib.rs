@@ -56,7 +56,9 @@ use std::path::PathBuf;
 #[serde(rename_all = "lowercase")]
 pub enum DownloadKind {
     #[default]
+    #[serde(alias = "Video")]
     Video,
+    #[serde(alias = "Audio")]
     Audio,
 }
 
@@ -69,8 +71,11 @@ pub enum DownloadKind {
 #[serde(rename_all = "lowercase")]
 pub enum ExternalDownloader {
     #[default]
+    #[serde(alias = "Standard")]
     Standard,
+    #[serde(alias = "Aria2c")]
     Aria2c,
+    #[serde(alias = "Suzumebin")]
     Suzumebin,
 }
 
