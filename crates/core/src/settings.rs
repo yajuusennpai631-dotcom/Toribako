@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// 現在の設定形式の版。
-pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 4;
 /// すずめ便で取得する1ファイルの既定の上限（バイト）。
 /// 異常に大きい全体サイズでディスクやメモリを圧迫しないための上限で、
 /// 設定 `max_download_bytes` で変えられる。
@@ -23,6 +23,9 @@ pub const MAX_DOWNLOAD_BYTES_LIMIT: u64 = 256 * 1024 * 1024 * 1024;
 pub const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 /// 同時ダウンロード数の上限。
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+/// 無出力タイムアウトの既定（秒）。応答しない取得先で何分も
+/// 止まらないよう有限にし、設定で変更できる（0で無制限）。
+pub const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_SECONDS: u64 = 180;
 /// 接続数の合計上限。同時ダウンロード数 × 1件あたりの接続数（aria2cや
 /// すずめ便の分割取得）がこれを超えないよう、設定の正規化で調整する。
 /// 相手サーバーへ過剰な接続を張らないための上限である。
@@ -82,7 +85,8 @@ pub struct AppSettings {
     pub info_timeout_seconds: u64,
     /// ダウンロード全体のタイムアウト（秒）。0なら無制限。
     pub download_timeout_seconds: u64,
-    /// ダウンロード中に何も出力がない状態が続いた場合のタイムアウト（秒）。0なら無制限。
+    /// ダウンロード中に何も出力がない状態が続いた場合のタイムアウト（秒）。
+    /// 既定は180秒。0なら無制限（設定で変更できる）。
     pub download_idle_timeout_seconds: u64,
     /// テーマ選択（system / dark / light）。画面の見た目だけに効く。
     pub theme: String,
@@ -112,7 +116,7 @@ impl Default for AppSettings {
             max_download_bytes: None,
             info_timeout_seconds: 120,
             download_timeout_seconds: 0,
-            download_idle_timeout_seconds: 0,
+            download_idle_timeout_seconds: DEFAULT_DOWNLOAD_IDLE_TIMEOUT_SECONDS,
             theme: "system".to_owned(),
             update_check_enabled: true,
         }
@@ -149,6 +153,16 @@ impl AppSettings {
                 "メタデータ埋め込みの既定をオフへ移行しました（すずめ便が既定で効くようにするため。設定で戻せます）"
                     .to_owned(),
             );
+        }
+        // 旧既定では無出力タイムアウトが無制限（0）で、応答しない
+        // 取得先では何分も止まったままになっていた。旧既定と明示指定を
+        // 区別できないため、一度だけ有限の既定へ移行する。
+        // 移行後は設定で0（無制限）へ戻すこともできる。
+        if self.version < 4 && self.download_idle_timeout_seconds == 0 {
+            self.download_idle_timeout_seconds = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_SECONDS;
+            warnings.push(format!(
+                "進みがないときに止めるまでの時間を、無制限から{DEFAULT_DOWNLOAD_IDLE_TIMEOUT_SECONDS}秒へ移行しました（設定で戻せます）"
+            ));
         }
         self.version = SETTINGS_SCHEMA_VERSION;
         if !matches!(self.theme.as_str(), "system" | "dark" | "light") {
@@ -400,6 +414,12 @@ mod tests {
         assert!(!settings.embed_metadata);
         assert_eq!(settings.max_concurrent_downloads, 1);
         assert_eq!(settings.info_timeout_seconds, 120);
+        // 無出力タイムアウトの既定は有限。全体は長い動画のため無制限。
+        assert_eq!(
+            settings.download_idle_timeout_seconds,
+            DEFAULT_DOWNLOAD_IDLE_TIMEOUT_SECONDS
+        );
+        assert_eq!(settings.download_timeout_seconds, 0);
     }
 
     #[test]
@@ -534,6 +554,23 @@ mod tests {
         assert!(!request.embed_metadata);
         assert!(!request.embed_subtitles);
         assert!(!request.embed_thumbnail);
+    }
+
+    #[test]
+    fn old_unlimited_idle_timeout_migrates_to_finite() {
+        let load = parse_settings(r#"{"version": 3, "download_idle_timeout_seconds": 0}"#);
+        assert_eq!(
+            load.settings.download_idle_timeout_seconds,
+            DEFAULT_DOWNLOAD_IDLE_TIMEOUT_SECONDS
+        );
+        assert_eq!(load.settings.version, SETTINGS_SCHEMA_VERSION);
+        assert!(load.warnings.iter().any(|w| w.contains("進みがない")));
+        // 移行後の版では、利用者が選んだ0（無制限）をそのまま守る。
+        let load = parse_settings(r#"{"version": 4, "download_idle_timeout_seconds": 0}"#);
+        assert_eq!(load.settings.download_idle_timeout_seconds, 0);
+        // 旧版でも0以外は利用者の指定として守る。
+        let load = parse_settings(r#"{"version": 3, "download_idle_timeout_seconds": 60}"#);
+        assert_eq!(load.settings.download_idle_timeout_seconds, 60);
     }
 
     #[test]

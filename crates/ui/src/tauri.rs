@@ -42,6 +42,18 @@ pub struct ProgressEvent {
     pub paused: Option<bool>,
     #[serde(default)]
     pub notice: Option<String>,
+    /// 何件中何件目か（1始まり）。
+    #[serde(default)]
+    pub index: Option<usize>,
+    /// この開始で作ったジョブの総数。
+    #[serde(default)]
+    pub total_jobs: Option<usize>,
+    /// 直近の作業内容の要約（URLや署名は伏せたもの）。
+    #[serde(default)]
+    pub activity: Option<String>,
+    /// ジョブが動き始めてからの経過秒数。
+    #[serde(default)]
+    pub elapsed_seconds: Option<u64>,
 }
 
 /// ページや直接リンクから見つかった保存候補1件。

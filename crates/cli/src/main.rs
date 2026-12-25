@@ -14,11 +14,11 @@ use seal_rust_core::direct::{
 use seal_rust_core::{
     append_history_entry, build_download_args, build_info_args, effective_connections,
     embed_fallback_notice, external_downloader_available, format_duration, format_unix_seconds_utc,
-    is_direct_media_url, load_history, load_settings, parse_media_info, parse_output_line,
-    sanitize_url_for_history, save_settings, select_direct_format, AppSettings, DownloadEvent,
-    DownloadHistoryEntry, DownloadKind, DownloadQueue, DownloadRequest, DownloadState,
-    EmbedRequests, ExternalDownloader, HistoryStatus, MediaFormat, MediaInfo, Quality,
-    MAX_MEDIA_INFO_BYTES,
+    is_direct_media_url, load_history, load_settings, mask_sensitive_text, parse_media_info,
+    parse_output_line, sanitize_url_for_history, save_settings, select_direct_format, AppSettings,
+    DownloadEvent, DownloadHistoryEntry, DownloadKind, DownloadQueue, DownloadRequest,
+    DownloadState, EmbedRequests, ExternalDownloader, HistoryStatus, MediaFormat, MediaInfo,
+    Quality, MAX_MEDIA_INFO_BYTES,
 };
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
@@ -1419,11 +1419,16 @@ fn print_download_event(id: u64, event: &DownloadEvent, output: &mut Option<Path
             *output = Some(path.clone());
             println!("[{id}] 結合中: {}", path.display());
         }
-        DownloadEvent::Processing(message) => println!("[{id}] 処理中: {message}"),
-        DownloadEvent::Error(message) => eprintln!("[{id}] エラー: {message}"),
+        DownloadEvent::Processing(message) => {
+            println!("[{id}] 処理中: {}", mask_sensitive_text(message));
+        }
+        DownloadEvent::Error(message) => {
+            eprintln!("[{id}] エラー: {}", mask_sensitive_text(message));
+        }
         DownloadEvent::Other(message) => {
-            if !message.is_empty() {
-                println!("[{id}] {message}");
+            // 抽出中の行も出す。URLや署名は伏せる。
+            if let Some(activity) = seal_rust_core::summarize_activity_line(message) {
+                println!("[{id}] {activity}");
             }
         }
     }
@@ -1462,6 +1467,16 @@ fn run_download(id: u64, request: &DownloadRequest, options: &JobOptions) -> Dow
         state.apply(&event);
     });
 
+    outcome_for_process_end(end, state, output)
+}
+
+/// yt-dlpの終了を結果へ写す。時間切れ（全体・無出力）は
+/// キャンセルではなく失敗として履歴へ残す。
+fn outcome_for_process_end(
+    end: Result<ProcessEnd, String>,
+    mut state: DownloadState,
+    output: Option<PathBuf>,
+) -> DownloadOutcome {
     match end {
         Ok(ProcessEnd::Exited(status)) => {
             state.finish(status.success(), output.clone());
@@ -1484,12 +1499,12 @@ fn run_download(id: u64, request: &DownloadRequest, options: &JobOptions) -> Dow
             }
         }
         Ok(ProcessEnd::TimedOut) => DownloadOutcome {
-            status: HistoryStatus::Cancelled,
+            status: HistoryStatus::Failed,
             output,
             error: Some("タイムアウトしたため、ダウンロードを止めました".to_owned()),
         },
         Ok(ProcessEnd::IdleTimedOut) => DownloadOutcome {
-            status: HistoryStatus::Cancelled,
+            status: HistoryStatus::Failed,
             output,
             error: Some("出力がない状態が続いたため、ダウンロードを止めました".to_owned()),
         },
@@ -1951,6 +1966,14 @@ mod tests {
             }
         });
         (format!("http://{address}"), count)
+    }
+
+    #[test]
+    fn timeout_is_failed_not_cancelled() {
+        for end in [ProcessEnd::TimedOut, ProcessEnd::IdleTimedOut] {
+            let outcome = outcome_for_process_end(Ok(end), DownloadState::Queued, None);
+            assert_eq!(outcome.status, HistoryStatus::Failed);
+        }
     }
 
     #[test]

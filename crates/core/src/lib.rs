@@ -8,6 +8,7 @@
 pub mod direct;
 pub mod history;
 pub mod info;
+pub mod jobs;
 #[cfg(feature = "direct-download")]
 pub mod page;
 pub mod queue;
@@ -24,11 +25,17 @@ pub use info::{
     format_duration, parse_media_info, MediaFormat, MediaInfo, PlaylistEntry, PlaylistThumbnail,
     MAX_FORMATS, MAX_MEDIA_INFO_BYTES, MAX_PLAYLIST_ENTRIES,
 };
+pub use jobs::{
+    mask_sensitive_text, summarize_activity_line, summarize_failure, JobEventInput, JobRow,
+    JobRowSeed, JobRowStatus, JobRows, JobSummary, StallPanel, CANCEL_RESPONSE_PANEL_SECONDS,
+    MAX_PENDING_JOB_EVENTS, QUEUED_WITHOUT_RUNNING_PANEL_SECONDS, STALL_NOTE_SECONDS,
+    STALL_PANEL_SECONDS, START_RESPONSE_PANEL_SECONDS,
+};
 pub use queue::{CancelOutcome, DownloadQueue, QueueJob, QueueSummary};
 pub use settings::{
     effective_connections, load_settings, parse_settings, save_settings, AppSettings, SettingsLoad,
-    DEFAULT_MAX_DOWNLOAD_BYTES, MAX_CONCURRENT_DOWNLOADS, MAX_DOWNLOAD_BYTES_LIMIT,
-    MAX_SETTINGS_BYTES, MAX_TOTAL_CONNECTIONS, SETTINGS_SCHEMA_VERSION,
+    DEFAULT_DOWNLOAD_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_DOWNLOAD_BYTES, MAX_CONCURRENT_DOWNLOADS,
+    MAX_DOWNLOAD_BYTES_LIMIT, MAX_SETTINGS_BYTES, MAX_TOTAL_CONNECTIONS, SETTINGS_SCHEMA_VERSION,
 };
 pub use suzumebin::{
     embed_fallback_notice, is_direct_media_url, select_direct_format, EmbedRequests,
@@ -385,11 +392,13 @@ fn append_downloader_args(
         // 自由記述の引数は受け付けず、数値だけから組み立てる。
         // -x: 1サーバーへの接続数、-s: 分割数、-k: 最小分割サイズ、
         // -c: 再開、進捗は1秒ごとに要約を出す。
+        // 接続・無通信・再試行にも上限を付け、応答しない取得先で
+        // 何分も止まらないようにする。
         args.push("--external-downloader".to_owned());
         args.push("aria2c".to_owned());
         args.push("--external-downloader-args".to_owned());
         args.push(format!(
-        "aria2c:-x{} -s{} -k{}M -c --file-allocation=none --summary-interval=1 --console-log-level=warn --auto-file-renaming=false --allow-overwrite=false",
+        "aria2c:-x{} -s{} -k{}M -c --file-allocation=none --summary-interval=1 --console-log-level=warn --auto-file-renaming=false --allow-overwrite=false --connect-timeout=15 --timeout=30 --max-tries=3 --retry-wait=3",
         request.aria2c_connections, request.aria2c_connections,
         request.aria2c_min_split_size_mb
     ));
@@ -409,6 +418,16 @@ pub fn build_download_args(request: &DownloadRequest) -> Result<Vec<String>, Cor
         "--progress".to_owned(),
         "--continue".to_owned(),
         "--no-overwrites".to_owned(),
+        // 待ちと再試行に上限を付ける。yt-dlp既定（リトライ10回等）の
+        // ままだと、応答しない取得先で画面が何分も「待機中」に見える。
+        // 全体タイムアウトは長い動画を考慮して既定では付けない
+        // （設定のdownload_timeout_secondsで変更できる）。
+        "--socket-timeout".to_owned(),
+        "15".to_owned(),
+        "-R".to_owned(),
+        "3".to_owned(),
+        "--extractor-retries".to_owned(),
+        "2".to_owned(),
         if request.playlist {
             "--yes-playlist".to_owned()
         } else {
@@ -649,7 +668,12 @@ impl DownloadState {
                     message: message.clone(),
                 };
             }
-            DownloadEvent::Other(_) => {}
+            DownloadEvent::Other(_) => {
+                // 抽出中の行。捨てずに情報取得中として扱う。
+                if matches!(self, Self::Queued) {
+                    *self = Self::FetchingInfo;
+                }
+            }
         }
     }
 
@@ -803,6 +827,15 @@ mod tests {
             .map(|pair| pair[1].clone())
             .expect("downloader args");
         assert!(downloader_args.starts_with("aria2c:-x8 -s8 -k2M -c "));
+        // aria2c側の待ちと再試行にも上限がある。
+        for expected in [
+            "--connect-timeout=15",
+            "--timeout=30",
+            "--max-tries=3",
+            "--retry-wait=3",
+        ] {
+            assert!(downloader_args.contains(expected), "{expected}");
+        }
         // 安全固定引数はaria2c使用時も外れない。
         assert_eq!(
             &args[..3],
@@ -856,10 +889,17 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|pair| pair == ["--extractor-retries", "1"]));
-        // ダウンロード側には情報取得用の絞り込みを付けない。
+        // ダウンロード側は一覧取得にはしないが、待ちと再試行には
+        // 上限を付ける（応答しない取得先で止まり続けないため）。
         let download = build_download_args(&request()).expect("valid request");
         assert!(!download.contains(&"--flat-playlist".to_owned()));
-        assert!(!download.contains(&"--socket-timeout".to_owned()));
+        assert!(download
+            .windows(2)
+            .any(|pair| pair == ["--socket-timeout", "15"]));
+        assert!(download.windows(2).any(|pair| pair == ["-R", "3"]));
+        assert!(download
+            .windows(2)
+            .any(|pair| pair == ["--extractor-retries", "2"]));
     }
 
     #[test]

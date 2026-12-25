@@ -53,7 +53,7 @@ class MainActivity : TauriActivity() {
         this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
   }
 
-  /** 起動に失敗したときの案内画面。ログはmkが送れる場所へ保存済み。 */
+  /** 起動に失敗したときの案内画面。ログは利用者が送れる場所へ保存済み。 */
   private fun showStartupError(error: Throwable) {
     val density = resources.displayMetrics.density
     fun dp(value: Int) = (value * density).toInt()

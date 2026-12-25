@@ -28,6 +28,21 @@ pub struct MediaInfo {
     pub uploader: Option<String>,
     #[serde(deserialize_with = "flexible_string")]
     pub channel: Option<String>,
+    /// 投稿者の別名。サイトによっては `uploader` / `channel` が無く、
+    /// 音楽系では `artist`、その他では `creator` 等だけが入る。
+    /// 配列で来る場合もあるため、文字列・配列の両方を受ける。
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub artist: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub artists: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub creator: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub creators: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub album_artist: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub composer: Option<String>,
     /// 長さ（秒）。yt-dlpの `duration` に対応する。
     #[serde(rename = "duration", deserialize_with = "flexible_f64")]
     pub duration_seconds: Option<f64>,
@@ -89,10 +104,19 @@ impl MediaInfo {
         self.title.as_deref().unwrap_or("タイトル不明")
     }
 
-    /// 投稿者名。`uploader` を優先し、無ければ `channel` を使う。
+    /// 投稿者名。`uploader`、`channel`、`artist`、`creator` 等の
+    /// 別名を順に見る。どれも無ければNone（画面では省略する）。
     #[must_use]
     pub fn uploader_or_channel(&self) -> Option<&str> {
-        self.uploader.as_deref().or(self.channel.as_deref())
+        self.uploader
+            .as_deref()
+            .or(self.channel.as_deref())
+            .or(self.artist.as_deref())
+            .or(self.artists.as_deref())
+            .or(self.creator.as_deref())
+            .or(self.creators.as_deref())
+            .or(self.album_artist.as_deref())
+            .or(self.composer.as_deref())
     }
 
     /// プレイリストかどうか。
@@ -210,6 +234,21 @@ pub struct PlaylistEntry {
     pub uploader: Option<String>,
     #[serde(deserialize_with = "flexible_string")]
     pub channel: Option<String>,
+    /// 投稿者の別名。サイトによっては `uploader` / `channel` が無く、
+    /// 音楽系では `artist`、その他では `creator` 等だけが入る。
+    /// 配列で来る場合もあるため、文字列・配列の両方を受ける。
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub artist: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub artists: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub creator: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub creators: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub album_artist: Option<String>,
+    #[serde(deserialize_with = "flexible_string_or_list")]
+    pub composer: Option<String>,
     #[serde(rename = "duration", deserialize_with = "flexible_f64")]
     pub duration_seconds: Option<f64>,
     #[serde(deserialize_with = "flexible_string")]
@@ -241,9 +280,18 @@ impl PlaylistEntry {
         self.title.as_deref().unwrap_or("タイトル不明")
     }
 
+    /// 投稿者名。別名（artist / creator等）も含めて順に見る。
     #[must_use]
     pub fn uploader_or_channel(&self) -> Option<&str> {
-        self.uploader.as_deref().or(self.channel.as_deref())
+        self.uploader
+            .as_deref()
+            .or(self.channel.as_deref())
+            .or(self.artist.as_deref())
+            .or(self.artists.as_deref())
+            .or(self.creator.as_deref())
+            .or(self.creators.as_deref())
+            .or(self.album_artist.as_deref())
+            .or(self.composer.as_deref())
     }
 
     /// 項目単体のURL。flat形式の `url` を優先し、無ければ `webpage_url`。
@@ -321,6 +369,42 @@ where
         }
         Some(serde_json::Value::Number(number)) => Some(number.to_string()),
         Some(serde_json::Value::Bool(flag)) => Some(flag.to_string()),
+        _ => None,
+    })
+}
+
+/// 文字列でも文字列の配列でも受ける。配列は「、」でつなぐ。
+/// `artists` / `creators` のような複数形の項目用。
+fn flexible_string_or_list<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::String(text)) => {
+            let text = text.trim().to_owned();
+            (!text.is_empty()).then_some(text)
+        }
+        Some(serde_json::Value::Array(items)) => {
+            let names: Vec<String> = items
+                .into_iter()
+                .filter_map(|item| match item {
+                    serde_json::Value::String(text) => {
+                        let text = text.trim().to_owned();
+                        (!text.is_empty()).then_some(text)
+                    }
+                    serde_json::Value::Object(map) => map
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|text| text.trim().to_owned())
+                        .filter(|text| !text.is_empty()),
+                    _ => None,
+                })
+                .take(8)
+                .collect();
+            (!names.is_empty()).then(|| names.join("、"))
+        }
+        Some(serde_json::Value::Number(number)) => Some(number.to_string()),
         _ => None,
     })
 }
@@ -470,6 +554,30 @@ mod tests {
         assert!(!info.formats[0].has_audio());
         assert!(info.formats[1].is_audio_only());
         assert_eq!(info.formats[0].size_bytes(), Some(123_456));
+    }
+
+    #[test]
+    fn uploader_aliases_are_used() {
+        // 音楽系ではartistだけ、その他ではcreatorだけが入ることがある。
+        let info = parse_media_info(
+            r#"{"title": "曲", "artist": "アーティスト名",
+                "entries": [
+                    {"id": "a", "title": "1曲目", "artists": ["甲", "乙"]},
+                    {"id": "b", "title": "2曲目", "creator": "作り手"},
+                    {"id": "c", "title": "3曲目", "album_artist": "アルバム名義"},
+                    {"id": "d", "title": "4曲目"}
+                ]}"#,
+        )
+        .expect("alias json");
+        assert_eq!(info.uploader_or_channel(), Some("アーティスト名"));
+        assert_eq!(info.entries[0].uploader_or_channel(), Some("甲、乙"));
+        assert_eq!(info.entries[1].uploader_or_channel(), Some("作り手"));
+        assert_eq!(info.entries[2].uploader_or_channel(), Some("アルバム名義"));
+        assert_eq!(info.entries[3].uploader_or_channel(), None);
+        // uploaderがあればそちらを優先する。
+        let info =
+            parse_media_info(r#"{"uploader": "投稿者", "artist": "歌手"}"#).expect("alias json");
+        assert_eq!(info.uploader_or_channel(), Some("投稿者"));
     }
 
     #[test]

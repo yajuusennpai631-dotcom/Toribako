@@ -39,3 +39,12 @@ toribako-crash.log
 # アイコン生成時のメタデータ（署名付きURLや生成IDを含むため公開しない）
 /icon-concepts/*.json
 /icon-concepts/media-generation-*.json
+
+# 会話・設計メモ、調査、撮影、アイコン案など公開しない作業記録
+# （既に追跡されているファイルには影響しない）
+/PLAN.md
+/DESIGN.md
+/research/
+/ui-screenshots/
+/icon-concepts/
+/.github/workflows/

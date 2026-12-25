@@ -20,8 +20,9 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use seal_rust_core::{
     build_download_args, extract_first_url, format_duration, format_unix_seconds_utc,
-    parse_media_info, validate_url, DownloadEvent, DownloadHistoryEntry, DownloadKind,
-    DownloadRequest, DownloadState, HistoryStatus, MediaFormat, MediaInfo, Quality,
+    parse_media_info, validate_url, DownloadHistoryEntry, DownloadKind, DownloadRequest,
+    HistoryStatus, JobEventInput, JobRow, JobRowSeed, JobRowStatus, JobRows, MediaFormat,
+    MediaInfo, Quality, StallPanel,
 };
 use std::path::PathBuf;
 
@@ -113,18 +114,25 @@ const MOCK_INFO_JSON: &str = r#"{
 const MOCK_PLAYLIST_JSON: &str = r#"{
   "id": "mock-playlist",
   "title": "冬休みのプレイリスト",
-  "uploader": "モックチャンネル",
+  "artist": "モックアーティスト",
   "extractor": "mock",
   "webpage_url": "https://example.com/playlist?list=mock-playlist",
   "entries": [
-    {"id": "mock-song-1", "title": "曲 1 — サンプルタイトル", "uploader": "モックチャンネル", "duration": 197, "url": "https://example.com/watch?v=mock-song-1"},
-    {"id": "mock-song-2", "title": "曲 2 — サンプルタイトル", "uploader": "モックチャンネル", "duration": 214},
-    {"id": "mock-song-3", "title": "曲 3 — とても長いタイトルのサンプルで、折り返しても一覧が崩れないことを確かめるための曲", "uploader": "モックチャンネル", "duration": 231},
-    {"id": "mock-song-4", "title": "曲 4 — サンプルタイトル", "uploader": "モックチャンネル", "duration": 248},
-    {"id": "mock-song-5", "title": "曲 5 — サンプルタイトル", "uploader": "モックチャンネル", "duration": 265},
-    {"id": "mock-song-6", "title": "曲 6 — サンプルタイトル", "uploader": "モックチャンネル", "duration": 282},
-    {"id": "mock-song-7", "title": "曲 7 — サンプルタイトル", "uploader": "モックチャンネル", "duration": 299},
-    {"id": "mock-song-8", "title": "曲 8 — サンプルタイトル", "uploader": "モックチャンネル", "duration": 316}
+    {"id": "mock-song-1", "title": "曲 1 — サンプルタイトル", "artist": "モックアーティスト", "duration": 197, "url": "https://example.com/watch?v=mock-song-1"},
+    {"id": "mock-song-2", "title": "曲 2 — リンクが無い項目", "duration": 214},
+    {"id": "mock-song-3", "title": "曲 3 — とても長いタイトルのサンプルで、折り返しても一覧が崩れないことを確かめるための曲", "creator": "作り手", "duration": 231, "url": "https://example.com/watch?v=mock-song-3"},
+    {"id": "mock-song-4", "title": "曲 4 — サンプルタイトル", "url": "https://example.com/watch?v=mock-song-4"},
+    {"id": "mock-song-5", "title": "曲 5 — サンプルタイトル", "artist": "モックアーティスト", "duration": 265, "url": "https://example.com/watch?v=mock-song-5"},
+    {"id": "mock-song-6", "title": "曲 6 — サンプルタイトル", "artist": "モックアーティスト", "duration": 282, "url": "https://example.com/watch?v=mock-song-6"},
+    {"id": "mock-song-7", "title": "曲 7 — サンプルタイトル", "duration": 299, "url": "https://example.com/watch?v=mock-song-7"},
+    {"id": "mock-song-8", "title": "曲 8 — サンプルタイトル", "artist": "モックアーティスト", "duration": 316, "url": "https://example.com/watch?v=mock-song-8"},
+    {"id": "mock-song-9", "title": "曲 9 — サンプルタイトル", "artist": "モックアーティスト", "duration": 203, "url": "https://example.com/watch?v=mock-song-9"},
+    {"id": "mock-song-10", "title": "曲 10 — サンプルタイトル", "artist": "モックアーティスト", "duration": 220, "url": "https://example.com/watch?v=mock-song-10"},
+    {"id": "mock-song-11", "title": "曲 11 — サンプルタイトル", "duration": 237, "url": "https://example.com/watch?v=mock-song-11"},
+    {"id": "mock-song-12", "title": "曲 12 — サンプルタイトル", "artist": "モックアーティスト", "duration": 254, "url": "https://example.com/watch?v=mock-song-12"},
+    {"id": "mock-song-13", "title": "曲 13 — サンプルタイトル", "artist": "モックアーティスト", "duration": 271, "url": "https://example.com/watch?v=mock-song-13"},
+    {"id": "mock-song-14", "title": "曲 14 — サンプルタイトル", "artist": "モックアーティスト", "duration": 288, "url": "https://example.com/watch?v=mock-song-14"},
+    {"id": "mock-song-15", "title": "曲 15 — サンプルタイトル", "artist": "モックアーティスト", "duration": 305, "url": "https://example.com/watch?v=mock-song-15"}
   ]
 }"#;
 
@@ -202,16 +210,120 @@ fn mock_candidates(url: &str, downloader: &str) -> Option<Vec<DownloadCandidate>
     }
 }
 
-/// 候補の大きさ表示。推定文字列があればそれを、無ければ数値から作る。
-fn candidate_size_text(candidate: &DownloadCandidate) -> String {
+/// 候補の大きさ表示。分からなければNoneにして、項目自体を出さない。
+fn candidate_size_text(candidate: &DownloadCandidate) -> Option<String> {
     if let Some(estimate) = &candidate.size_estimate {
         if !estimate.trim().is_empty() {
-            return estimate.clone();
+            return Some(estimate.clone());
         }
     }
-    candidate
-        .size_bytes
-        .map_or_else(|| "大きさ不明".to_owned(), format_bytes)
+    candidate.size_bytes.map(format_bytes)
+}
+
+/// あるものだけを「・」でつなぐ。全部無ければNone。
+fn meta_join(parts: &[Option<String>]) -> Option<String> {
+    let parts: Vec<&str> = parts
+        .iter()
+        .filter_map(|part| part.as_deref())
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" ・ "))
+}
+
+/// 現在時刻（ミリ秒）。停滞判定と経過表示に使う。
+fn now_ms() -> u64 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        js_sys::Date::now() as u64
+    }
+}
+
+/// 秒数を「3分20秒」「45秒」の形にする。
+fn format_elapsed(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{}時間{}分", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}分{}秒", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}秒")
+    }
+}
+
+/// モックの初期ジョブ行。`?mock=jobs` で15件の複数表示、
+/// `?mock=stall` で停滞パネルを確認できる。
+fn mock_job_rows() -> JobRows {
+    let now = now_ms();
+    let mut rows = JobRows::new();
+    if mock_flag("jobs") || mock_flag("stall") {
+        let seeds: Vec<JobRowSeed> = (1..=15)
+            .map(|index| JobRowSeed {
+                title: format!("曲 {index} — サンプルタイトル"),
+                uploader: (index % 4 != 0).then(|| "モックアーティスト".to_owned()),
+                duration_seconds: Some(180.0 + f64::from(index) * 17.0),
+            })
+            .collect();
+        let started = now.saturating_sub(125_000);
+        rows.begin_batch(seeds, "aria2c", started);
+        rows.assign_job_ids(&(1..=15).collect::<Vec<_>>(), started + 100);
+        for job_id in 1..=3 {
+            rows.apply_event(
+                JobEventInput {
+                    job_id,
+                    status: "completed".to_owned(),
+                    ..JobEventInput::default()
+                },
+                started + 60_000,
+            );
+        }
+        let active_at = if mock_flag("stall") {
+            now.saturating_sub(61_000)
+        } else {
+            now.saturating_sub(2_000)
+        };
+        rows.apply_event(
+            JobEventInput {
+                job_id: 4,
+                status: "downloading".to_owned(),
+                percent: Some(42.0),
+                total: Some("約8MB".to_owned()),
+                speed: Some("1.2MB/s".to_owned()),
+                eta: Some("00:04".to_owned()),
+                downloader: Some("aria2c".to_owned()),
+                connections: Some(4),
+                activity: Some("ダウンロード中".to_owned()),
+                ..JobEventInput::default()
+            },
+            active_at,
+        );
+        rows.observe(now);
+        rows
+    } else {
+        rows.set_rows(
+            vec![JobRowSeed {
+                title: "冬休みの工作記録 — テスト動画".to_owned(),
+                uploader: Some("モックチャンネル".to_owned()),
+                duration_seconds: Some(754.0),
+            }],
+            "standard",
+            now.saturating_sub(12_000),
+        );
+        rows.assign_job_ids(&[1], now.saturating_sub(11_900));
+        rows.apply_event(
+            JobEventInput {
+                job_id: 1,
+                status: "downloading".to_owned(),
+                percent: Some(42.0),
+                total: Some("約60MB".to_owned()),
+                speed: Some("8.4MB/s".to_owned()),
+                eta: Some("00:09".to_owned()),
+                activity: Some("ダウンロード中".to_owned()),
+                ..JobEventInput::default()
+            },
+            now.saturating_sub(1_000),
+        );
+        rows
+    }
 }
 
 fn mock_history() -> Vec<DownloadHistoryEntry> {
@@ -348,25 +460,20 @@ fn human_format_label(format: &MediaFormat) -> String {
     }
 }
 
-fn state_label(state: &DownloadState) -> String {
-    match state {
-        DownloadState::Queued => "待機中".to_owned(),
-        DownloadState::FetchingInfo => "情報を取得中".to_owned(),
-        // パーセントは大きな数字で別に出すため、ここでは繰り返さない。
-        DownloadState::Downloading { .. } => "ダウンロード中".to_owned(),
-        DownloadState::Processing => "変換・埋め込み中".to_owned(),
-        DownloadState::Completed { .. } => "完了".to_owned(),
-        DownloadState::Failed { message } => format!("失敗: {message}"),
-        DownloadState::Cancelled => "キャンセル済み".to_owned(),
+fn row_status_label(row: &JobRow) -> String {
+    if row.paused && row.status.is_running() {
+        "一時停止中".to_owned()
+    } else {
+        row.status.label().to_owned()
     }
 }
 
-fn status_label(status: HistoryStatus) -> &'static str {
+fn status_label(status: HistoryStatus) -> Option<&'static str> {
     match status {
-        HistoryStatus::Completed => "完了",
-        HistoryStatus::Failed => "失敗",
-        HistoryStatus::Cancelled => "キャンセル",
-        HistoryStatus::Unknown => "不明",
+        HistoryStatus::Completed => Some("完了"),
+        HistoryStatus::Failed => Some("失敗"),
+        HistoryStatus::Cancelled => Some("キャンセル済み"),
+        HistoryStatus::Unknown => None,
     }
 }
 
@@ -483,8 +590,8 @@ fn App() -> impl IntoView {
     let sheet_open = RwSignal::new(false);
     let choice = RwSignal::new(FormatChoice::Height720);
     let embed_subtitles = RwSignal::new(false);
-    let embed_thumbnail = RwSignal::new(true);
-    let embed_metadata = RwSignal::new(true);
+    let embed_thumbnail = RwSignal::new(false);
+    let embed_metadata = RwSignal::new(false);
     let playlist = RwSignal::new(false);
     let output_dir = RwSignal::new("downloads".to_owned());
     let theme = RwSignal::new("system".to_owned());
@@ -492,58 +599,40 @@ fn App() -> impl IntoView {
     let aria2c_connections = RwSignal::new("4".to_owned());
     let direct_connections = RwSignal::new("4".to_owned());
     let direct_speed_limit_kib = RwSignal::new(String::new());
+    // 同時実行数（1〜4、既定1）と、進みがないときに止めるまでの秒数。
+    let max_concurrent = RwSignal::new("1".to_owned());
+    let idle_timeout_seconds = RwSignal::new("180".to_owned());
 
-    let state = RwSignal::new(if tauri_mode {
-        DownloadState::Queued
+    // ジョブ行モデル。開始ボタンを押した瞬間に選択項目から全行を作り、
+    // イベントは該当行だけを更新する。全体表示は行の集計から計算する。
+    let job_rows = RwSignal::new(if tauri_mode {
+        JobRows::new()
     } else {
-        DownloadState::Downloading { percent: 42.0 }
+        mock_job_rows()
     });
-    let speed = RwSignal::new(if tauri_mode {
-        "-".to_owned()
-    } else {
-        "8.4MB/s".to_owned()
-    });
-    let eta = RwSignal::new(if tauri_mode {
-        "-".to_owned()
-    } else {
-        "00:09".to_owned()
-    });
-    let running = RwSignal::new(false);
+    // 行ごとの再試行用オプション（開始オプションのJSON）。
+    let retry_options = RwSignal::new(Vec::<Option<serde_json::Value>>::new());
     let cancel_requested = RwSignal::new(false);
+    let confirm_cancel_all = RwSignal::new(false);
+    let expanded_failures = RwSignal::new(Vec::<usize>::new());
+    // 停滞判定と経過表示のための現在時刻。1秒ごとに進める。
+    let tick_ms = RwSignal::new(now_ms());
+    let mock_next_job_id = RwSignal::new(1000_u64);
+    let mock_generation = RwSignal::new(0_u64);
     let history = RwSignal::new(if tauri_mode {
         Vec::new()
     } else {
         mock_history()
     });
     let notice = RwSignal::new(Option::<String>::None);
-    let job_title = RwSignal::new(if tauri_mode {
-        "まだダウンロードしていません".to_owned()
-    } else {
-        "冬休みの工作記録 — テスト動画".to_owned()
-    });
-    let total_size = RwSignal::new(if tauri_mode {
-        "-".to_owned()
-    } else {
-        "約60MB".to_owned()
-    });
-    // 実行中ジョブの一覧。プレイリストは項目ごとに別ジョブになる。
-    let current_job_ids = RwSignal::new(Vec::<u64>::new());
     let app_version = RwSignal::new(if tauri_mode {
         String::new()
     } else {
-        "0.1.4（モック）".to_owned()
+        "0.1.7（モック）".to_owned()
     });
     let yt_dlp_version = RwSignal::new(String::new());
     // 設定はJSONのまま保持し、保存時に知らない項目を落とさない。
     let saved_settings = RwSignal::new(Option::<serde_json::Value>::None);
-    // 実行中ジョブの方法・接続数・一時停止。進捗イベントの任意項目で
-    // 更新し、すずめ便のときだけ一時停止／再開を出す。
-    let active_downloader = RwSignal::new("standard".to_owned());
-    let connections = RwSignal::new(Option::<u32>::None);
-    let paused = RwSignal::new(false);
-    // 扱えない形式で標準へ戻したときの知らせ。スナックバーは消えるため、
-    // ダウンロード画面にも残して分かるようにする。
-    let fallback_notice = RwSignal::new(Option::<String>::None);
     // アプリ自動更新。想定コマンドは check_update / download_update /
     // install_update、進捗イベントは update-progress（tauri.rs参照）。
     // モックでは既定で更新ありの知らせを出し、?mock=no-update で
@@ -555,7 +644,7 @@ fn App() -> impl IntoView {
     let latest_version = RwSignal::new(if tauri_mode || mock_no_update {
         Option::<String>::None
     } else {
-        Some("0.1.5".to_owned())
+        Some("0.1.8".to_owned())
     });
     let update_notes = RwSignal::new(Option::<String>::None);
     let update_banner = RwSignal::new(!tauri_mode && !mock_no_update);
@@ -566,113 +655,81 @@ fn App() -> impl IntoView {
     let update_message = RwSignal::new(Option::<String>::None);
     let update_path = RwSignal::new(Option::<String>::None);
 
+    // 停滞判定と生存確認表示のため、1秒ごとに時刻を進める。
+    spawn_local(async move {
+        loop {
+            TimeoutFuture::new(1_000).await;
+            let now = now_ms();
+            tick_ms.set(now);
+            job_rows.update(|rows| rows.observe(now));
+        }
+    });
+
     if tauri_mode {
         // 実エンジンからの進捗イベントを受け取る。
         listen_progress(move |event| {
-            if !current_job_ids.get_untracked().contains(&event.job_id) {
-                return;
-            }
+            // 未知のジョブIDでも捨てない。開始応答より先に届いた
+            // イベントは行モデルが一時保持し、ID登録後に再生する。
             let is_terminal = matches!(event.status.as_str(), "completed" | "failed" | "cancelled");
+            let notice_text = event.notice.clone();
+            let status = event.status.clone();
+            let message = event.message.clone();
+            job_rows.update(|rows| {
+                rows.apply_event(
+                    JobEventInput {
+                        job_id: event.job_id,
+                        status: event.status,
+                        percent: event.percent,
+                        total: event.total,
+                        speed: event.speed,
+                        eta: event.eta,
+                        output_path: event.output_path,
+                        message: event.message,
+                        title: event.title,
+                        downloader: event.downloader,
+                        connections: event.connections,
+                        paused: event.paused,
+                        notice: event.notice,
+                        index: event.index,
+                        total_jobs: event.total_jobs,
+                        activity: event.activity,
+                        elapsed_seconds: event.elapsed_seconds,
+                    },
+                    now_ms(),
+                );
+            });
+            if let Some(text) = notice_text {
+                if status == "downloading" || status == "queued" || status == "fetching_info" {
+                    notice.set(Some(text));
+                }
+            }
             if is_terminal {
-                current_job_ids.update(|ids| ids.retain(|id| *id != event.job_id));
-            }
-            let all_done = current_job_ids.get_untracked().is_empty();
-            if is_terminal && all_done {
-                paused.set(false);
-            }
-            if let Some(title) = &event.title {
-                job_title.set(title.clone());
-            }
-            if let Some(total) = &event.total {
-                total_size.set(total.clone());
-            }
-            if let Some(value) = &event.downloader {
-                // すずめ便を選んでいたのに標準で進んでいる場合は、
-                // 扱えない形式で戻したことが分かるよう知らせを残す。
-                if value == "standard"
-                    && downloader.get_untracked() == "suzumebin"
-                    && active_downloader.get_untracked() == "suzumebin"
-                {
-                    let message = event
-                        .notice
-                        .clone()
-                        .or_else(|| event.message.clone())
-                        .unwrap_or_else(|| {
-                            "この形式はすずめ便で扱えないため、標準の方法で保存しています。"
-                                .to_owned()
-                        });
-                    fallback_notice.set(Some(message.clone()));
-                    notice.set(Some(message));
-                }
-                active_downloader.set(value.clone());
-            }
-            if event.connections.is_some() {
-                connections.set(event.connections);
-            }
-            if let Some(value) = event.paused {
-                paused.set(value);
-            }
-            if let Some(message) = &event.notice {
-                if event.status == "downloading" || event.status == "queued" {
-                    fallback_notice.set(Some(message.clone()));
-                    notice.set(Some(message.clone()));
-                }
-            }
-            match event.status.as_str() {
-                "queued" => {
-                    state.set(DownloadState::Queued);
-                    if let Some(message) = &event.message {
-                        notice.set(Some(message.clone()));
-                    }
-                }
-                "fetching_info" => state.set(DownloadState::FetchingInfo),
-                "downloading" => {
-                    state.set(DownloadState::Downloading {
-                        percent: event.percent.unwrap_or(0.0),
-                    });
-                    speed.set(event.speed.clone().unwrap_or_else(|| "-".to_owned()));
-                    eta.set(event.eta.clone().unwrap_or_else(|| "-".to_owned()));
-                }
-                "processing" => state.set(DownloadState::Processing),
-                "completed" => {
-                    state.set(DownloadState::Completed {
-                        output: event.output_path.clone().map(PathBuf::from),
-                    });
-                    speed.set("-".to_owned());
-                    eta.set("-".to_owned());
-                    running.set(!all_done);
-                    if all_done {
+                let summary = job_rows.get_untracked().summary();
+                if !summary.is_active() && summary.total > 0 {
+                    confirm_cancel_all.set(false);
+                    if summary.failed > 0 {
+                        notice.set(Some(format!(
+                            "{}件完了、{}件失敗しました。失敗したものは再試行できます。",
+                            summary.completed, summary.failed
+                        )));
+                    } else if summary.cancelled > 0 && summary.completed == 0 {
+                        notice.set(Some("キャンセル済みです。".to_owned()));
+                    } else {
                         notice.set(Some("ダウンロードが完了しました。".to_owned()));
                     }
-                    spawn_local(async move {
-                        if let Ok(page_data) =
-                            invoke::<HistoryPage>("list_history", serde_json::json!({"limit": 100}))
-                                .await
-                        {
-                            history.set(page_data.entries);
-                        }
-                    });
+                } else if status == "failed" {
+                    if let Some(message) = message {
+                        notice.set(Some(message));
+                    }
                 }
-                "failed" => {
-                    state.set(DownloadState::Failed {
-                        message: event
-                            .message
-                            .clone()
-                            .unwrap_or_else(|| "失敗しました".to_owned()),
-                    });
-                    speed.set("-".to_owned());
-                    eta.set("-".to_owned());
-                    running.set(!all_done);
-                    notice.set(event.message.clone());
-                }
-                "cancelled" => {
-                    state.set(DownloadState::Cancelled);
-                    speed.set("-".to_owned());
-                    eta.set("-".to_owned());
-                    running.set(!all_done);
-                    notice.set(Some("キャンセルしました。".to_owned()));
-                }
-                _ => {}
+                spawn_local(async move {
+                    if let Ok(page_data) =
+                        invoke::<HistoryPage>("list_history", serde_json::json!({"limit": 100}))
+                            .await
+                    {
+                        history.set(page_data.entries);
+                    }
+                });
             }
         });
 
@@ -701,13 +758,19 @@ fn App() -> impl IntoView {
                     }
                     playlist.set(flag("playlist", false));
                     embed_subtitles.set(flag("embed_subtitles", false));
-                    embed_metadata.set(flag("embed_metadata", true));
+                    embed_metadata.set(flag("embed_metadata", false));
                     embed_thumbnail.set(flag("embed_thumbnail", false));
                     downloader.set(match text("downloader").as_deref() {
                         Some("aria2c") => "aria2c".to_owned(),
                         Some("suzumebin") => "suzumebin".to_owned(),
                         _ => "standard".to_owned(),
                     });
+                    if let Some(value) = number("max_concurrent_downloads") {
+                        max_concurrent.set(value.to_string());
+                    }
+                    if let Some(value) = number("download_idle_timeout_seconds") {
+                        idle_timeout_seconds.set(value.to_string());
+                    }
                     if let Some(value) = number("aria2c_connections") {
                         aria2c_connections.set(value.to_string());
                     }
@@ -767,7 +830,7 @@ fn App() -> impl IntoView {
             }
             if let Ok(info) = invoke::<AppInfo>("app_info", serde_json::json!({})).await {
                 app_version.set(info.app_version);
-                yt_dlp_version.set(info.yt_dlp_version.unwrap_or_else(|| "不明".to_owned()));
+                yt_dlp_version.set(info.yt_dlp_version.unwrap_or_default());
             }
             // 共有メニューから開かれた場合は、受け取ったURLを入れておく。
             if let Ok(Some(shared)) =
@@ -899,14 +962,14 @@ fn App() -> impl IntoView {
         spawn_local(async move {
             TimeoutFuture::new(600).await;
             if mock_no_update {
-                latest_version.set(Some("0.1.4".to_owned()));
+                latest_version.set(Some("0.1.7".to_owned()));
                 update_available.set(false);
                 update_message.set(Some("今の版が最新です（モック）。".to_owned()));
             } else {
-                latest_version.set(Some("0.1.5".to_owned()));
+                latest_version.set(Some("0.1.8".to_owned()));
                 update_available.set(true);
                 update_banner.set(true);
-                update_message.set(Some("新しい版 0.1.5 があります（モック）。".to_owned()));
+                update_message.set(Some("新しい版 0.1.8 があります（モック）。".to_owned()));
             }
             update_checking.set(false);
         });
@@ -1170,25 +1233,361 @@ fn App() -> impl IntoView {
         });
     };
 
+    // モック実行。行ごとに順番に進め、実エンジンと同じ行モデルを更新する。
+    let mock_simulate = move |targets: Vec<usize>| {
+        let generation = mock_generation.get_untracked() + 1;
+        mock_generation.set(generation);
+        let mock_fallback =
+            downloader.get_untracked() == "suzumebin" && url.get_untracked().contains("fallback");
+        spawn_local(async move {
+            for (position, row_index) in targets.iter().enumerate() {
+                let Some(job_id) = job_rows
+                    .get_untracked()
+                    .rows()
+                    .get(*row_index)
+                    .and_then(|row| row.job_id)
+                else {
+                    continue;
+                };
+                job_rows.update(|rows| {
+                    rows.apply_event(
+                        JobEventInput {
+                            job_id,
+                            status: "fetching_info".to_owned(),
+                            activity: Some("情報を取得中".to_owned()),
+                            ..JobEventInput::default()
+                        },
+                        now_ms(),
+                    );
+                });
+                TimeoutFuture::new(300).await;
+                let mut cancelled = false;
+                for step in 1..=10_u32 {
+                    // 一時停止中は進めない。再開かキャンセルを待つ。
+                    loop {
+                        let paused = job_rows
+                            .get_untracked()
+                            .rows()
+                            .get(*row_index)
+                            .is_some_and(|row| row.paused);
+                        if !paused || cancel_requested.get_untracked() {
+                            break;
+                        }
+                        TimeoutFuture::new(200).await;
+                    }
+                    TimeoutFuture::new(220).await;
+                    if mock_generation.get_untracked() != generation {
+                        return;
+                    }
+                    if cancel_requested.get_untracked() {
+                        cancelled = true;
+                        break;
+                    }
+                    if mock_fallback && position == 0 && step == 3 {
+                        let message = "この形式はすずめ便で扱えないため、標準の方法で保存しています（モック）。"
+                            .to_owned();
+                        job_rows.update(|rows| {
+                            rows.apply_event(
+                                JobEventInput {
+                                    job_id,
+                                    status: "downloading".to_owned(),
+                                    downloader: Some("standard".to_owned()),
+                                    notice: Some(message.clone()),
+                                    activity: Some("標準の方法で取得中".to_owned()),
+                                    ..JobEventInput::default()
+                                },
+                                now_ms(),
+                            );
+                        });
+                        notice.set(Some(message));
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    let percent = f64::from(step) * 10.0;
+                    job_rows.update(|rows| {
+                        rows.apply_event(
+                            JobEventInput {
+                                job_id,
+                                status: "downloading".to_owned(),
+                                percent: Some(percent),
+                                total: Some("約60MB".to_owned()),
+                                speed: Some("8.4MB/s".to_owned()),
+                                eta: Some(format!("00:{:02}", 10 - step)),
+                                activity: Some("ダウンロード中".to_owned()),
+                                ..JobEventInput::default()
+                            },
+                            now_ms(),
+                        );
+                    });
+                }
+                if cancelled {
+                    job_rows.update(|rows| {
+                        for index in &targets {
+                            if let Some(row) = rows.rows().get(*index) {
+                                if !row.status.is_finished() {
+                                    if let Some(id) = row.job_id {
+                                        rows.apply_event(
+                                            JobEventInput {
+                                                job_id: id,
+                                                status: "cancelled".to_owned(),
+                                                message: Some("キャンセルしました".to_owned()),
+                                                ..JobEventInput::default()
+                                            },
+                                            now_ms(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    notice.set(Some("キャンセル済みです（モック）。".to_owned()));
+                    return;
+                }
+                job_rows.update(|rows| {
+                    rows.apply_event(
+                        JobEventInput {
+                            job_id,
+                            status: "processing".to_owned(),
+                            activity: Some("仕上げ中".to_owned()),
+                            ..JobEventInput::default()
+                        },
+                        now_ms(),
+                    );
+                });
+                TimeoutFuture::new(300).await;
+                if mock_generation.get_untracked() != generation {
+                    return;
+                }
+                let title = job_rows
+                    .get_untracked()
+                    .rows()
+                    .get(*row_index)
+                    .map_or_else(|| "テスト動画".to_owned(), |row| row.title.clone());
+                let output =
+                    PathBuf::from(output_dir.get_untracked()).join(format!("{title} [mock].mp4"));
+                job_rows.update(|rows| {
+                    rows.apply_event(
+                        JobEventInput {
+                            job_id,
+                            status: "completed".to_owned(),
+                            output_path: Some(output.to_string_lossy().into_owned()),
+                            activity: Some("完了".to_owned()),
+                            ..JobEventInput::default()
+                        },
+                        now_ms(),
+                    );
+                });
+                let mut entry = DownloadHistoryEntry::new(
+                    1_798_122_600,
+                    url.get_untracked(),
+                    DownloadKind::Video,
+                    HistoryStatus::Completed,
+                );
+                entry.title = Some(title);
+                entry.uploader = Some("モックチャンネル".to_owned());
+                entry.output_path = Some(output);
+                entry.file_size_bytes = Some(62_914_560);
+                history.update(|entries| entries.insert(0, entry));
+            }
+            if !cancel_requested.get_untracked() {
+                notice.set(Some(
+                    "モックのダウンロードが完了し、履歴へ追加しました。".to_owned(),
+                ));
+            }
+        });
+    };
+
+    // 準備済みの行（開始直後・再試行）を実際に始める。
+    // 実エンジンでは行ごとのオプションで開始し、戻ったIDをその行へ
+    // 割り当てる。応答より先に届いたイベントは行モデルが再生する。
+    let start_targets = move |targets: Vec<usize>| {
+        cancel_requested.set(false);
+        confirm_cancel_all.set(false);
+        if tauri_mode {
+            let options_list = retry_options.get_untracked();
+            spawn_local(async move {
+                for row_index in targets {
+                    let Some(Some(options)) = options_list.get(row_index) else {
+                        job_rows.update(|rows| {
+                            rows.fail_start_row(
+                                row_index,
+                                "再試行の情報が残っていません。もう一度リンクを取得してください",
+                                now_ms(),
+                            );
+                        });
+                        continue;
+                    };
+                    match invoke::<Vec<u64>>(
+                        "start_download",
+                        serde_json::json!({"options": options}),
+                    )
+                    .await
+                    {
+                        Ok(job_ids) => {
+                            if let Some(job_id) = job_ids.first() {
+                                job_rows.update(|rows| {
+                                    rows.assign_job_id(row_index, *job_id, now_ms());
+                                });
+                            } else {
+                                job_rows.update(|rows| {
+                                    rows.fail_start_row(
+                                        row_index,
+                                        "開始応答にジョブが含まれていませんでした",
+                                        now_ms(),
+                                    );
+                                });
+                            }
+                        }
+                        Err(message) => {
+                            notice.set(Some(message.clone()));
+                            job_rows.update(|rows| {
+                                rows.fail_start_row(row_index, &message, now_ms());
+                            });
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        // モックではIDを割り当ててから疑似実行する。
+        for row_index in &targets {
+            let job_id = mock_next_job_id.get_untracked();
+            mock_next_job_id.set(job_id + 1);
+            job_rows.update(|rows| rows.assign_job_id(*row_index, job_id, now_ms()));
+        }
+        mock_simulate(targets);
+    };
+
+    // 失敗した曲だけを再試行する。完了済みは含めない。
+    let retry_row = move |row_index: usize| {
+        let downloader_name = downloader.get_untracked();
+        let prepared = {
+            let mut prepared = false;
+            job_rows.update(|rows| {
+                prepared = rows.prepare_retry(row_index, &downloader_name, now_ms());
+            });
+            prepared
+        };
+        if prepared {
+            page.set(Page::Downloads);
+            start_targets(vec![row_index]);
+        }
+    };
+
+    let retry_failed = move |_| {
+        let downloader_name = downloader.get_untracked();
+        let mut targets = Vec::new();
+        job_rows.update(|rows| {
+            targets = rows.prepare_retry_failed(&downloader_name, now_ms());
+        });
+        if !targets.is_empty() {
+            page.set(Page::Downloads);
+            start_targets(targets);
+        }
+    };
+
+    // 指定した行をキャンセルする。
+    let cancel_rows = move |indices: Vec<usize>| {
+        if indices.is_empty() {
+            return;
+        }
+        job_rows.update(|rows| rows.mark_cancel_requested(&indices, now_ms()));
+        confirm_cancel_all.set(false);
+        if tauri_mode {
+            let job_ids: Vec<u64> = {
+                let rows = job_rows.get_untracked();
+                indices
+                    .iter()
+                    .filter_map(|index| rows.rows().get(*index).and_then(|row| row.job_id))
+                    .collect()
+            };
+            if job_ids.is_empty() {
+                notice.set(Some(
+                    "開始応答を待っているため、まだキャンセルできません。".to_owned(),
+                ));
+                return;
+            }
+            spawn_local(async move {
+                for job_id in job_ids {
+                    let _ =
+                        invoke::<bool>("cancel_download", serde_json::json!({"job_id": job_id}))
+                            .await;
+                }
+            });
+            return;
+        }
+        cancel_requested.set(true);
+        mock_generation.update(|generation| *generation += 1);
+        job_rows.update(|rows| {
+            for index in &indices {
+                if let Some(row) = rows.rows().get(*index) {
+                    if !row.status.is_finished() {
+                        if let Some(job_id) = row.job_id {
+                            rows.apply_event(
+                                JobEventInput {
+                                    job_id,
+                                    status: "cancelled".to_owned(),
+                                    message: Some("キャンセルしました".to_owned()),
+                                    ..JobEventInput::default()
+                                },
+                                now_ms(),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        notice.set(Some("キャンセル済みです（モック）。".to_owned()));
+    };
+
+    let cancel_all = move |_| {
+        let indices = job_rows.get_untracked().unfinished_row_indices();
+        cancel_rows(indices);
+    };
+
+    // 停滞した行をキャンセルして、終わってから再試行する。
+    let cancel_and_retry = move |row_index: usize| {
+        job_rows.update(|rows| rows.dismiss_stall_panel(now_ms()));
+        cancel_rows(vec![row_index]);
+        spawn_local(async move {
+            for _ in 0..75 {
+                TimeoutFuture::new(200).await;
+                let finished = job_rows
+                    .get_untracked()
+                    .rows()
+                    .get(row_index)
+                    .is_some_and(|row| row.status.is_finished());
+                if finished {
+                    retry_row(row_index);
+                    return;
+                }
+            }
+            notice.set(Some(
+                "キャンセルの応答がありません。少し待ってから再試行してください。".to_owned(),
+            ));
+        });
+    };
+
+    let dismiss_stall = move |_| {
+        job_rows.update(|rows| rows.dismiss_stall_panel(now_ms()));
+    };
+
     let start_download = move |_| {
         sheet_open.set(false);
         let (kind, quality) = choice.get().kind_and_quality();
-        // プレイリストのときは、選んだ項目の番号（1始まり）を渡す。
-        // 全件選択のときは省略し、従来どおり全件として扱う。
         let entry_count = info.get().map_or(0, |media| media.entries.len());
-        let selected_items: Vec<usize> = playlist_selected
+        let selected_indices: Vec<usize> = playlist_selected
             .get()
             .iter()
             .enumerate()
             .filter(|(_, selected)| **selected)
-            .map(|(index, _)| index + 1)
+            .map(|(index, _)| index)
             .collect();
+        let selected_items: Vec<usize> = selected_indices.iter().map(|index| index + 1).collect();
         let playlist_items = if entry_count > 0 && selected_items.len() < entry_count {
-            Some(selected_items)
+            Some(selected_items.clone())
         } else {
             None
         };
-        // 選んだ項目はURL付きでも渡し、エンジンが項目ごとに別ジョブへ展開する。
         let playlist_entries: Vec<serde_json::Value> = info
             .get()
             .map(|media| {
@@ -1196,9 +1595,7 @@ fn App() -> impl IntoView {
                     .entries
                     .iter()
                     .enumerate()
-                    .filter(|(index, _)| {
-                        playlist_selected.get().get(*index).copied().unwrap_or(true)
-                    })
+                    .filter(|(index, _)| selected_indices.contains(index))
                     .map(|(index, entry)| {
                         serde_json::json!({
                             "index": index + 1,
@@ -1213,28 +1610,56 @@ fn App() -> impl IntoView {
             })
             .unwrap_or_default();
         let want_playlist = playlist.get() || entry_count > 0;
-        // 候補を選んだ場合は候補IDだけを返す。署名付きURLは画面に無い。
         let candidate_id = selected_candidate.get();
         let chosen_candidate = candidates
             .get()
             .into_iter()
             .find(|candidate| Some(&candidate.id) == candidate_id.as_ref());
-        // 候補を選んだ取得はすずめ便の経路として扱う。
         let effective_downloader = if chosen_candidate.is_some() {
             "suzumebin".to_owned()
         } else {
             downloader.get()
         };
-        active_downloader.set(effective_downloader.clone());
-        paused.set(false);
-        fallback_notice.set(None);
-        connections.set(if effective_downloader == "suzumebin" {
-            direct_connections.get().trim().parse().ok()
-        } else if effective_downloader == "aria2c" {
-            aria2c_connections.get().trim().parse().ok()
+
+        // 開始ボタンを押した瞬間に、選択項目から全行を生成して出す。
+        let seeds: Vec<JobRowSeed> = if entry_count > 0 {
+            let media = info.get().expect("playlist info");
+            selected_indices
+                .iter()
+                .filter_map(|index| media.entries.get(*index))
+                .map(|entry| JobRowSeed {
+                    title: entry.display_title().to_owned(),
+                    uploader: entry.uploader_or_channel().map(str::to_owned),
+                    duration_seconds: entry.duration_seconds,
+                })
+                .collect()
+        } else if let Some(candidate) = &chosen_candidate {
+            vec![JobRowSeed {
+                title: candidate
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "ファイル".to_owned()),
+                uploader: None,
+                duration_seconds: None,
+            }]
+        } else if let Some(media) = info.get() {
+            vec![JobRowSeed {
+                title: media.display_title().to_owned(),
+                uploader: media.uploader_or_channel().map(str::to_owned),
+                duration_seconds: media.duration_seconds,
+            }]
         } else {
-            None
-        });
+            vec![JobRowSeed {
+                title: "ダウンロード".to_owned(),
+                uploader: None,
+                duration_seconds: None,
+            }]
+        };
+        if seeds.is_empty() {
+            notice.set(Some("保存するものを1件以上選んでください。".to_owned()));
+            return;
+        }
+
         if tauri_mode {
             if let Err(error) = validate_url(&url.get()) {
                 url_error.set(Some(error.to_string()));
@@ -1255,16 +1680,7 @@ fn App() -> impl IntoView {
                     "extractor": media.extractor,
                 })
             });
-            if let Some(media) = info.get() {
-                job_title.set(media.display_title().to_owned());
-            }
-            if let Some(candidate) = &chosen_candidate {
-                if let Some(title) = &candidate.title {
-                    job_title.set(title.clone());
-                }
-                total_size.set(candidate_size_text(candidate));
-            }
-            let options = serde_json::json!({
+            let base_options = serde_json::json!({
                 "url": url.get(),
                 "kind": kind,
                 "max_height": max_height,
@@ -1279,32 +1695,65 @@ fn App() -> impl IntoView {
                 "downloader": effective_downloader,
                 "candidate_id": candidate_id,
             });
-            running.set(true);
-            state.set(DownloadState::Queued);
-            speed.set("-".to_owned());
-            eta.set("-".to_owned());
-            total_size.set("-".to_owned());
+            // 行ごとの再試行オプション。プレイリストは項目ごとに分ける。
+            let options_list: Vec<Option<serde_json::Value>> = if entry_count > 0 {
+                playlist_entries
+                    .iter()
+                    .map(|entry| {
+                        let mut options = base_options.clone();
+                        if let Some(object) = options.as_object_mut() {
+                            object
+                                .insert("playlist_entries".to_owned(), serde_json::json!([entry]));
+                            object.insert(
+                                "playlist_items".to_owned(),
+                                serde_json::json!([entry
+                                    .get("index")
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Null)]),
+                            );
+                            object.insert("candidate_id".to_owned(), serde_json::Value::Null);
+                        }
+                        Some(options)
+                    })
+                    .collect()
+            } else {
+                vec![Some(base_options.clone())]
+            };
+            let row_count = seeds.len();
+            retry_options.set(options_list);
+            job_rows.update(|rows| rows.begin_batch(seeds, &effective_downloader, now_ms()));
             page.set(Page::Downloads);
             notice.set(Some("ダウンロードを開始しています…".to_owned()));
+            // 全体を1回で開始し、戻り値の順序で行へ割り当てる。
+            // 応答より先に届いたイベントは行モデルが一時保持する。
             spawn_local(async move {
-                match invoke::<Vec<u64>>("start_download", serde_json::json!({"options": options}))
-                    .await
+                match invoke::<Vec<u64>>(
+                    "start_download",
+                    serde_json::json!({"options": base_options}),
+                )
+                .await
                 {
                     Ok(job_ids) => {
-                        current_job_ids.set(job_ids);
-                        notice.set(None);
+                        job_rows.update(|rows| rows.assign_job_ids(&job_ids, now_ms()));
+                        if job_ids.len() == row_count {
+                            notice.set(None);
+                        } else {
+                            notice.set(Some(format!(
+                                "{}件中{}件の開始応答を受け取りました。",
+                                row_count,
+                                job_ids.len()
+                            )));
+                        }
                     }
                     Err(message) => {
-                        running.set(false);
-                        state.set(DownloadState::Failed {
-                            message: message.clone(),
-                        });
-                        notice.set(Some(message));
+                        notice.set(Some(message.clone()));
+                        job_rows.update(|rows| rows.fail_pending_start(&message, now_ms()));
                     }
                 }
             });
             return;
         }
+
         let mut request = DownloadRequest::new(url.get(), PathBuf::from(output_dir.get()));
         request.kind = kind;
         request.quality = quality;
@@ -1312,132 +1761,43 @@ fn App() -> impl IntoView {
         request.embed_subtitles = embed_subtitles.get();
         request.embed_metadata = embed_metadata.get();
         request.embed_thumbnail = embed_thumbnail.get();
-
         if let Err(error) = build_download_args(&request) {
             url_error.set(Some(error.to_string()));
             page.set(Page::Home);
             return;
         }
         url_error.set(None);
-        cancel_requested.set(false);
-        if let Some(candidate) = &chosen_candidate {
-            if let Some(title) = &candidate.title {
-                job_title.set(title.clone());
-            }
-            total_size.set(candidate_size_text(candidate));
-        } else if let Some(media) = info.get() {
-            job_title.set(media.display_title().to_owned());
-        }
-        // モックではURLに「fallback」を含むと、すずめ便で扱えない形式を
-        // 標準へ戻した表示を確認できる。
-        let mock_fallback = downloader.get() == "suzumebin" && url.get().contains("fallback");
-        running.set(true);
-        state.set(DownloadState::Queued);
-        speed.set("-".to_owned());
-        eta.set("-".to_owned());
+        let row_count = seeds.len();
+        retry_options.set(vec![None; row_count]);
+        job_rows.update(|rows| rows.begin_batch(seeds, &effective_downloader, now_ms()));
         page.set(Page::Downloads);
         notice.set(Some(
             "モック実行中です。実際のダウンロードは行われていません。".to_owned(),
         ));
-
-        spawn_local(async move {
-            for step in 1..=20_u32 {
-                // 一時停止中は進めない。再開かキャンセルを待つ。
-                while paused.get() && !cancel_requested.get() {
-                    TimeoutFuture::new(200).await;
-                }
-                TimeoutFuture::new(260).await;
-                if mock_fallback && step == 3 {
-                    active_downloader.set("standard".to_owned());
-                    connections.set(None);
-                    let message =
-                        "この形式はすずめ便で扱えないため、標準の方法で保存しています（モック）。"
-                            .to_owned();
-                    fallback_notice.set(Some(message.clone()));
-                    notice.set(Some(message));
-                }
-                if cancel_requested.get() {
-                    state.update(DownloadState::cancel);
-                    speed.set("-".to_owned());
-                    eta.set("-".to_owned());
-                    running.set(false);
-                    paused.set(false);
-                    notice.set(Some("キャンセルしました（モック）。".to_owned()));
-                    return;
-                }
-                #[allow(clippy::cast_precision_loss)]
-                let percent = f64::from(step) * 5.0;
-                state.update(|current| {
-                    current.apply(&DownloadEvent::Progress {
-                        percent,
-                        total: Some("約60MB".to_owned()),
-                        speed: Some("8.4MB/s".to_owned()),
-                        eta: Some(format!("00:{:02}", 20 - step)),
-                    });
-                });
-                speed.set("8.4MB/s".to_owned());
-                eta.set(format!("00:{:02}", 20 - step));
-            }
-            state.update(|current| {
-                current.apply(&DownloadEvent::Processing(
-                    "[Metadata] モック処理".to_owned(),
-                ));
-            });
-            TimeoutFuture::new(600).await;
-            let output = PathBuf::from(output_dir.get())
-                .join("冬休みの工作記録 — テスト動画 [mock-001].mp4");
-            state.update(|current| current.finish(true, Some(output.clone())));
-            paused.set(false);
-            speed.set("-".to_owned());
-            eta.set("-".to_owned());
-            running.set(false);
-            let mut entry =
-                DownloadHistoryEntry::new(1_798_122_600, url.get(), kind, HistoryStatus::Completed);
-            entry.title = Some("冬休みの工作記録 — テスト動画".to_owned());
-            entry.uploader = Some("モックチャンネル".to_owned());
-            entry.output_path = Some(output);
-            entry.file_size_bytes = Some(62_914_560);
-            entry.duration_seconds = Some(754.0);
-            history.update(|entries| entries.insert(0, entry));
-            notice.set(Some(
-                "モックのダウンロードが完了し、履歴へ追加しました。".to_owned(),
-            ));
-        });
+        start_targets((0..row_count).collect());
     };
 
-    let cancel_download = move |_| {
-        if tauri_mode {
-            let job_ids = current_job_ids.get();
-            if !job_ids.is_empty() {
-                spawn_local(async move {
-                    for job_id in job_ids {
-                        let _ = invoke::<bool>(
-                            "cancel_download",
-                            serde_json::json!({"job_id": job_id}),
-                        )
-                        .await;
-                    }
-                });
-            }
-            return;
-        }
-        cancel_requested.set(true);
-        if !running.get() {
-            state.update(DownloadState::cancel);
-            speed.set("-".to_owned());
-            eta.set("-".to_owned());
-        }
-    };
-
-    // 一時停止／再開はすずめ便のジョブだけ。実エンジンでは
-    // pause_download / resume_download がfalseを返したら、その旨を出す。
+    // 一時停止／再開はすずめ便の実行中ジョブだけ。
     let toggle_pause = move |_| {
-        if !running.get() || active_downloader.get() != "suzumebin" {
-            return;
-        }
-        let want_pause = !paused.get();
+        let (job_ids, want_pause) = {
+            let rows = job_rows.get_untracked();
+            let active: Vec<&JobRow> = rows
+                .rows()
+                .iter()
+                .filter(|row| row.status.is_running() && row.downloader == "suzumebin")
+                .collect();
+            if active.is_empty() {
+                return;
+            }
+            (
+                active
+                    .iter()
+                    .filter_map(|row| row.job_id)
+                    .collect::<Vec<_>>(),
+                !active.iter().any(|row| row.paused),
+            )
+        };
         if tauri_mode {
-            let job_ids = current_job_ids.get();
             if job_ids.is_empty() {
                 return;
             }
@@ -1456,7 +1816,6 @@ fn App() -> impl IntoView {
                     }
                 }
                 if accepted {
-                    paused.set(want_pause);
                     notice.set(Some(if want_pause {
                         "一時停止しました。".to_owned()
                     } else {
@@ -1468,7 +1827,27 @@ fn App() -> impl IntoView {
             });
             return;
         }
-        paused.set(want_pause);
+        job_rows.update(|rows| {
+            for job_id in &job_ids {
+                rows.apply_event(
+                    JobEventInput {
+                        job_id: *job_id,
+                        status: "downloading".to_owned(),
+                        paused: Some(want_pause),
+                        activity: Some(
+                            if want_pause {
+                                "一時停止中"
+                            } else {
+                                "ダウンロード中"
+                            }
+                            .to_owned(),
+                        ),
+                        ..JobEventInput::default()
+                    },
+                    now_ms(),
+                );
+            }
+        });
         notice.set(Some(if want_pause {
             "一時停止しました（モック）。".to_owned()
         } else {
@@ -1509,6 +1888,18 @@ fn App() -> impl IntoView {
             );
             // "standard" / "aria2c" / "suzumebin" をそのまま保存する。
             object.insert("downloader".to_owned(), serde_json::json!(downloader.get()));
+            if let Ok(value) = max_concurrent.get().trim().parse::<u64>() {
+                object.insert(
+                    "max_concurrent_downloads".to_owned(),
+                    serde_json::json!(value.clamp(1, 4)),
+                );
+            }
+            if let Ok(value) = idle_timeout_seconds.get().trim().parse::<u64>() {
+                object.insert(
+                    "download_idle_timeout_seconds".to_owned(),
+                    serde_json::json!(value),
+                );
+            }
             if let Ok(value) = aria2c_connections.get().trim().parse::<u64>() {
                 object.insert("aria2c_connections".to_owned(), serde_json::json!(value));
             }
@@ -1900,157 +2291,786 @@ fn App() -> impl IntoView {
                         view! {
                             <section class="page" aria-label="ダウンロード">
                                 <h1 class="page-title">"ダウンロード"</h1>
-                                <p class="job-title">{move || job_title.get()}</p>
                                 {move || {
-                                    fallback_notice.get().map(|message| {
+                                    let rows = job_rows.get();
+                                    let summary = rows.summary();
+                                    let now = tick_ms.get();
+                                    if rows.is_empty() {
+                                        return view! {
+                                            <div class="empty-state">
+                                                <p>
+                                                    "まだダウンロードしていません。リンクを貼ると、ここに進み具合が出ます。"
+                                                </p>
+                                                <button
+                                                    type="button"
+                                                    class="button secondary"
+                                                    on:click=move |_| page.set(Page::Home)
+                                                >
+                                                    "リンクを貼る"
+                                                </button>
+                                            </div>
+                                        }
+                                            .into_any();
+                                    }
+                                    // 標準へ戻した知らせは、消える通知とは別に残す。
+                                    let fallback = rows
+                                        .rows()
+                                        .iter()
+                                        .find_map(|row| row.notice.clone());
+                                    let stall = rows.stall_panel(now);
+                                    let stall_view = stall.map(|panel| {
+                                        let (title, body, retry_index) = match panel {
+                                            StallPanel::RowUnchanged {
+                                                row_index,
+                                                seconds,
+                                            } => (
+                                                "進みが止まっている可能性があります".to_owned(),
+                                                format!(
+                                                    "{seconds}秒ほど変化がありません。取得先の応答を待っているか、止まっている可能性があります。"
+                                                ),
+                                                Some(row_index),
+                                            ),
+                                            StallPanel::QueuedWithoutRunning {
+                                                seconds,
+                                            } => (
+                                                "待機中のまま進んでいません".to_owned(),
+                                                format!(
+                                                    "実行中のものが無いのに、待機中が{seconds}秒残っています。"
+                                                ),
+                                                None,
+                                            ),
+                                            StallPanel::StartNoResponse { seconds } => (
+                                                "開始の応答を待っています".to_owned(),
+                                                format!(
+                                                    "開始を頼んでから{seconds}秒、応答がありません。"
+                                                ),
+                                                None,
+                                            ),
+                                            StallPanel::CancelNoResponse { seconds } => (
+                                                "キャンセルの応答を待っています".to_owned(),
+                                                format!(
+                                                    "キャンセルを頼んでから{seconds}秒、応答がありません。"
+                                                ),
+                                                None,
+                                            ),
+                                        };
+                                        view! {
+                                            <div class="stall-panel" role="alert">
+                                                <strong>{title}</strong>
+                                                <p>{body}</p>
+                                                <div class="button-row stall-actions">
+                                                    {retry_index.map(|row_index| {
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class="button primary"
+                                                                on:click=move |_| {
+                                                                    cancel_and_retry(row_index);
+                                                                }
+                                                            >
+                                                                "キャンセルして再試行"
+                                                            </button>
+                                                        }
+                                                    })}
+                                                    <button
+                                                        type="button"
+                                                        class="button secondary"
+                                                        on:click=dismiss_stall
+                                                    >
+                                                        "このまま待つ"
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        }
+                                    });
+                                    let fallback_view = fallback.map(|message| {
                                         view! {
                                             <div class="fallback-panel" role="status">
                                                 <strong>"標準の方法で保存しています"</strong>
                                                 <p>{message}</p>
                                             </div>
                                         }
-                                    })
-                                }}
-                                <p class="big-percent">
-                                    {move || match state.get() {
-                                        DownloadState::Downloading { percent } => {
-                                            format!("{percent:.0}%")
-                                        }
-                                        DownloadState::Completed { .. } => "100%".to_owned(),
-                                        DownloadState::Processing => "仕上げ中".to_owned(),
-                                        DownloadState::Queued => "待機中".to_owned(),
-                                        DownloadState::FetchingInfo => "取得中".to_owned(),
-                                        DownloadState::Failed { .. } => "失敗".to_owned(),
-                                        DownloadState::Cancelled => "中止".to_owned(),
-                                    }}
-                                </p>
-                                <div
-                                    class="progress-track"
-                                    role="progressbar"
-                                    aria-label="ダウンロードの進み具合"
-                                    aria-valuemin="0"
-                                    aria-valuemax="100"
-                                    aria-valuenow=move || {
-                                        match state.get() {
-                                            DownloadState::Downloading { percent } => {
-                                                format!("{percent:.0}")
-                                            }
-                                            DownloadState::Completed { .. } => {
-                                                "100".to_owned()
-                                            }
-                                            _ => "0".to_owned(),
-                                        }
-                                    }
-                                >
-                                    <div
-                                        class="progress-bar"
-                                        style=move || {
-                                            let percent = match state.get() {
-                                                DownloadState::Downloading { percent } => percent,
-                                                DownloadState::Completed { .. }
-                                                | DownloadState::Processing => 100.0,
-                                                _ => 0.0,
-                                            };
-                                            format!("width: {percent:.0}%")
-                                        }
-                                    ></div>
-                                </div>
-                                <dl class="stat-list">
-                                    <div>
-                                        <dt>"状態"</dt>
-                                        <dd>{move || {
-                                            if paused.get() && running.get() {
-                                                "一時停止中".to_owned()
-                                            } else {
-                                                state_label(&state.get())
-                                            }
-                                        }}</dd>
-                                    </div>
-                                    <div>
-                                        <dt>"方法"</dt>
-                                        <dd>{move || {
-                                            downloader_label(&active_downloader.get())
-                                        }}</dd>
-                                    </div>
-                                    {move || {
-                                        connections.get().map(|value| {
-                                            view! {
-                                                <div>
-                                                    <dt>"接続数"</dt>
-                                                    <dd>{format!("{value}接続")}</dd>
-                                                </div>
-                                            }
-                                        })
-                                    }}
-                                    <div>
-                                        <dt>"速度"</dt>
-                                        <dd>{move || speed.get()}</dd>
-                                    </div>
-                                    <div>
-                                        <dt>"残り時間"</dt>
-                                        <dd>{move || eta.get()}</dd>
-                                    </div>
-                                    <div>
-                                        <dt>"大きさ"</dt>
-                                        <dd>{move || total_size.get()}</dd>
-                                    </div>
-                                </dl>
-                                <div class="button-row">
-                                    {move || {
-                                        (active_downloader.get() == "suzumebin")
+                                    });
+                                    let survival = meta_join(&[
+                                        rows.elapsed_seconds(now)
+                                            .map(|seconds| {
+                                                format!(
+                                                    "開始してから{}",
+                                                    format_elapsed(seconds)
+                                                )
+                                            }),
+                                        rows.since_last_event_seconds(now)
+                                            .map(|seconds| {
+                                                if seconds == 0 {
+                                                    "最後の更新は今".to_owned()
+                                                } else {
+                                                    format!(
+                                                        "最後の更新は{}前",
+                                                        format_elapsed(seconds)
+                                                    )
+                                                }
+                                            }),
+                                    ]);
+                                    let active_suzumebin = rows.rows().iter().any(|row| {
+                                        row.status.is_running()
+                                            && row.downloader == "suzumebin"
+                                    });
+                                    let any_paused = rows
+                                        .rows()
+                                        .iter()
+                                        .any(|row| row.status.is_running() && row.paused);
+                                    let has_pending_start = rows.has_pending_start();
+                                    let action_buttons = view! {
+                                        <div class="button-row">
+                                            {active_suzumebin.then(|| {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="button secondary"
+                                                        aria-pressed=any_paused.to_string()
+                                                        on:click=toggle_pause
+                                                    >
+                                                        {if any_paused {
+                                                            "再開"
+                                                        } else {
+                                                            "一時停止"
+                                                        }}
+                                                    </button>
+                                                }
+                                            })}
+                                            {(summary.failed > 0).then(|| {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="button secondary"
+                                                        disabled=has_pending_start
+                                                        on:click=retry_failed
+                                                    >
+                                                        {format!(
+                                                            "失敗した{}件を再試行",
+                                                            summary.failed
+                                                        )}
+                                                    </button>
+                                                }
+                                            })}
+                                            {summary.is_active().then(|| {
+                                                if confirm_cancel_all.get() {
+                                                    view! {
+                                                        <span class="cancel-confirm">
+                                                            <span>
+                                                                {format!(
+                                                                    "残り{}件をすべてキャンセルしますか",
+                                                                    summary.running
+                                                                        + summary.queued
+                                                                )}
+                                                            </span>
+                                                            <button
+                                                                type="button"
+                                                                class="button danger"
+                                                                on:click=cancel_all
+                                                            >
+                                                                "すべてキャンセルする"
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class="button secondary"
+                                                                on:click=move |_| {
+                                                                    confirm_cancel_all.set(false);
+                                                                }
+                                                            >
+                                                                "やめる"
+                                                            </button>
+                                                        </span>
+                                                    }
+                                                        .into_any()
+                                                } else {
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="button danger"
+                                                            disabled=has_pending_start
+                                                            on:click=move |_| {
+                                                                confirm_cancel_all.set(true);
+                                                            }
+                                                        >
+                                                            <Icon paths=ICON_X />
+                                                            {if summary.total > 1 {
+                                                                "すべてキャンセル"
+                                                            } else {
+                                                                "キャンセル"
+                                                            }}
+                                                        </button>
+                                                    }
+                                                        .into_any()
+                                                }
+                                            })}
+                                            {(!summary.is_active()
+                                                && !url.get_untracked().trim().is_empty())
                                             .then(|| {
                                                 view! {
                                                     <button
                                                         type="button"
                                                         class="button secondary"
-                                                        disabled=move || !running.get()
-                                                        aria-pressed=move || {
-                                                            paused.get().to_string()
-                                                        }
-                                                        on:click=toggle_pause
+                                                        on:click=start_download
                                                     >
-                                                        {move || {
-                                                            if paused.get() {
-                                                                "再開"
-                                                            } else {
-                                                                "一時停止"
-                                                            }
+                                                        {if tauri_mode {
+                                                            "もう一度ダウンロード"
+                                                        } else {
+                                                            "もう一度モック実行"
                                                         }}
                                                     </button>
                                                 }
-                                            })
-                                    }}
-                                    <button
-                                        type="button"
-                                        class="button danger"
-                                        disabled=move || !running.get()
-                                        on:click=cancel_download
-                                    >
-                                        <Icon paths=ICON_X />
-                                        "キャンセル"
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="button secondary"
-                                        disabled=move || {
-                                            running.get() || url.get().trim().is_empty()
-                                        }
-                                        on:click=start_download
-                                    >
-                                        {if tauri_mode {
-                                            "もう一度ダウンロード"
+                                            })}
+                                        </div>
+                                    };
+
+                                    if summary.total == 1 {
+                                        let row = rows.rows()[0].clone();
+                                        let big = if row.paused && row.status.is_running() {
+                                            "一時停止中".to_owned()
                                         } else {
-                                            "もう一度モック実行"
-                                        }}
-                                    </button>
-                                </div>
-                                <p class="hint">
-                                    {if tauri_mode {
-                                        "すずめ便のときは一時停止と再開ができます。キャンセルすると、ダウンロードのプロセスごと止めます。"
+                                            match row.status {
+                                                JobRowStatus::Downloading => row
+                                                    .percent
+                                                    .map_or_else(
+                                                        || "ダウンロード中".to_owned(),
+                                                        |percent| format!("{percent:.0}%"),
+                                                    ),
+                                                JobRowStatus::Completed => {
+                                                    "100%".to_owned()
+                                                }
+                                                JobRowStatus::Processing => {
+                                                    "仕上げ中".to_owned()
+                                                }
+                                                JobRowStatus::Queued => "待機中".to_owned(),
+                                                JobRowStatus::Preparing => {
+                                                    "準備中".to_owned()
+                                                }
+                                                JobRowStatus::FetchingInfo => {
+                                                    "情報取得中".to_owned()
+                                                }
+                                                JobRowStatus::Failed => "失敗".to_owned(),
+                                                JobRowStatus::Cancelled => {
+                                                    "キャンセル済み".to_owned()
+                                                }
+                                            }
+                                        };
+                                        let percent_value = match row.status {
+                                            JobRowStatus::Completed
+                                            | JobRowStatus::Processing => 100.0,
+                                            JobRowStatus::Downloading => {
+                                                row.percent.unwrap_or(0.0)
+                                            }
+                                            _ => 0.0,
+                                        };
+                                        let stats: Vec<(&str, String)> = {
+                                            let mut stats = vec![
+                                                ("状態", row_status_label(&row)),
+                                                (
+                                                    "方法",
+                                                    downloader_label(&row.downloader)
+                                                        .to_owned(),
+                                                ),
+                                            ];
+                                            if let Some(value) = row.connections {
+                                                stats.push((
+                                                    "接続数",
+                                                    format!("{value}接続"),
+                                                ));
+                                            }
+                                            // 値が来るまで項目自体を出さない。
+                                            if let Some(value) = &row.speed {
+                                                stats.push(("速度", value.clone()));
+                                            }
+                                            if let Some(value) = &row.eta {
+                                                stats.push(("残り時間", value.clone()));
+                                            }
+                                            if let Some(value) = &row.total {
+                                                stats.push(("大きさ", value.clone()));
+                                            }
+                                            if let Some(value) = &row.activity {
+                                                stats.push(("作業内容", value.clone()));
+                                            }
+                                            stats
+                                        };
+                                        let failure = (row.status == JobRowStatus::Failed)
+                                            .then(|| {
+                                                let summary_text = row
+                                                    .failure_summary()
+                                                    .unwrap_or_else(|| "失敗".to_owned());
+                                                let detail = row.message.clone();
+                                                let expanded =
+                                                    expanded_failures.get().contains(&0);
+                                                view! {
+                                                    <div class="failure-panel" role="alert">
+                                                        <strong>
+                                                            {format!("失敗: {summary_text}")}
+                                                        </strong>
+                                                        {detail.map(|detail| {
+                                                            view! {
+                                                                <div>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="text-button"
+                                                                        aria-expanded=expanded
+                                                                            .to_string()
+                                                                        on:click=move |_| {
+                                                                            expanded_failures
+                                                                                .update(|list| {
+                                                                                    if list
+                                                                                        .contains(&0)
+                                                                                    {
+                                                                                        list.retain(
+                                                                                            |index| {
+                                                                                                *index
+                                                                                                    != 0
+                                                                                            },
+                                                                                        );
+                                                                                    } else {
+                                                                                        list.push(0);
+                                                                                    }
+                                                                                });
+                                                                        }
+                                                                    >
+                                                                        {if expanded {
+                                                                            "詳しい理由を閉じる"
+                                                                        } else {
+                                                                            "詳しい理由"
+                                                                        }}
+                                                                    </button>
+                                                                    {expanded.then(|| {
+                                                                        view! {
+                                                                            <p class="failure-detail">
+                                                                                {detail}
+                                                                            </p>
+                                                                        }
+                                                                    })}
+                                                                </div>
+                                                            }
+                                                        })}
+                                                        <button
+                                                            type="button"
+                                                            class="button primary"
+                                                            disabled=has_pending_start
+                                                            on:click=move |_| retry_row(0)
+                                                        >
+                                                            "再試行"
+                                                        </button>
+                                                    </div>
+                                                }
+                                            });
+                                        view! {
+                                            <div>
+                                                <p class="job-title">{row.title.clone()}</p>
+                                                {fallback_view}
+                                                {stall_view}
+                                                <p class="big-percent">{big}</p>
+                                                <div
+                                                    class="progress-track"
+                                                    role="progressbar"
+                                                    aria-label="ダウンロードの進み具合"
+                                                    aria-valuemin="0"
+                                                    aria-valuemax="100"
+                                                    aria-valuenow=format!("{percent_value:.0}")
+                                                >
+                                                    <div
+                                                        class="progress-bar"
+                                                        style=format!(
+                                                            "width: {percent_value:.0}%"
+                                                        )
+                                                    ></div>
+                                                </div>
+                                                {survival.map(|text| {
+                                                    view! {
+                                                        <p class="survival-line">{text}</p>
+                                                    }
+                                                })}
+                                                {row.stall_note(now).map(|note| {
+                                                    view! {
+                                                        <p class="stall-note">{note}</p>
+                                                    }
+                                                })}
+                                                <dl class="stat-list">
+                                                    {stats
+                                                        .into_iter()
+                                                        .map(|(label, value)| {
+                                                            view! {
+                                                                <div>
+                                                                    <dt>{label}</dt>
+                                                                    <dd>{value}</dd>
+                                                                </div>
+                                                            }
+                                                        })
+                                                        .collect_view()}
+                                                </dl>
+                                                {failure}
+                                                {action_buttons}
+                                                <p class="hint">
+                                                    {if tauri_mode {
+                                                        "すずめ便のときは一時停止と再開ができます。キャンセルすると、ダウンロードのプロセスごと止めます。"
+                                                    } else {
+                                                        "モック表示です。進捗はタイマーで進む疑似表示です。"
+                                                    }}
+                                                </p>
+                                            </div>
+                                        }
+                                            .into_any()
                                     } else {
-                                        "モック表示です。進捗はタイマーで進む疑似表示です。"
-                                    }}
-                                </p>
+                                        let overall = rows.overall_percent();
+                                        let active_rows: Vec<JobRow> = rows
+                                            .rows()
+                                            .iter()
+                                            .filter(|row| row.status.is_running())
+                                            .cloned()
+                                            .collect();
+                                        let all_rows = rows.rows().to_vec();
+                                        view! {
+                                            <div>
+                                                <p class="job-summary">
+                                                    <span>
+                                                        {format!(
+                                                            "{}件中{}件完了・{}件実行中・{}件待機中",
+                                                            summary.total,
+                                                            summary.completed,
+                                                            summary.running,
+                                                            summary.queued
+                                                        )}
+                                                    </span>
+                                                    {(summary.failed > 0).then(|| {
+                                                        view! {
+                                                            <span class="summary-failed">
+                                                                {format!(
+                                                                    "・{}件失敗",
+                                                                    summary.failed
+                                                                )}
+                                                            </span>
+                                                        }
+                                                    })}
+                                                    {(summary.cancelled > 0).then(|| {
+                                                        view! {
+                                                            <span>
+                                                                {format!(
+                                                                    "・{}件キャンセル済み",
+                                                                    summary.cancelled
+                                                                )}
+                                                            </span>
+                                                        }
+                                                    })}
+                                                </p>
+                                                {fallback_view}
+                                                {stall_view}
+                                                <p class="big-percent">
+                                                    {format!(
+                                                        "{} / {}件完了",
+                                                        summary.completed,
+                                                        summary.total
+                                                    )}
+                                                </p>
+                                                <div
+                                                    class="progress-track"
+                                                    role="progressbar"
+                                                    aria-label="全体の進み具合"
+                                                    aria-valuemin="0"
+                                                    aria-valuemax="100"
+                                                    aria-valuenow=format!("{overall:.0}")
+                                                >
+                                                    <div
+                                                        class="progress-bar"
+                                                        style=format!("width: {overall:.0}%")
+                                                    ></div>
+                                                </div>
+                                                {survival.map(|text| {
+                                                    view! {
+                                                        <p class="survival-line">{text}</p>
+                                                    }
+                                                })}
+                                                {(!active_rows.is_empty()).then(|| {
+                                                    view! {
+                                                        <section
+                                                            class="active-section"
+                                                            aria-label="いま保存しているもの"
+                                                        >
+                                                            <h2 class="section-label">
+                                                                "いま保存しているもの"
+                                                            </h2>
+                                                            <ul class="job-list">
+                                                                {active_rows
+                                                                    .into_iter()
+                                                                    .map(|row| {
+                                                                        let row_index = row.index;
+                                                                        let meta = meta_join(&[
+                                                                            row.percent.map(
+                                                                                |percent| {
+                                                                                    format!(
+                                                                                        "{percent:.0}%"
+                                                                                    )
+                                                                                },
+                                                                            ),
+                                                                            row.speed.clone(),
+                                                                            row.eta
+                                                                                .as_ref()
+                                                                                .map(|eta| {
+                                                                                    format!(
+                                                                                        "残り{eta}"
+                                                                                    )
+                                                                                }),
+                                                                            row.total.clone(),
+                                                                            Some(
+                                                                                match row
+                                                                                    .connections
+                                                                                {
+                                                                                    Some(
+                                                                                        value,
+                                                                                    ) => format!(
+                                                                                        "{}・{}接続",
+                                                                                        downloader_label(
+                                                                                            &row.downloader,
+                                                                                        ),
+                                                                                        value
+                                                                                    ),
+                                                                                    None => {
+                                                                                        downloader_label(
+                                                                                            &row.downloader,
+                                                                                        )
+                                                                                        .to_owned()
+                                                                                    }
+                                                                                },
+                                                                            ),
+                                                                        ]);
+                                                                        let percent_value =
+                                                                            row.percent
+                                                                                .unwrap_or(0.0);
+                                                                        view! {
+                                                                            <li class="job-row active">
+                                                                                <div class="job-row-main">
+                                                                                    <span class="job-index">
+                                                                                        {row_index + 1}
+                                                                                    </span>
+                                                                                    <span class="job-text">
+                                                                                        <span class="job-row-title">
+                                                                                            {row.title.clone()}
+                                                                                        </span>
+                                                                                        {meta.map(|meta| {
+                                                                                            view! {
+                                                                                                <span class="job-meta">
+                                                                                                    {meta}
+                                                                                                </span>
+                                                                                            }
+                                                                                        })}
+                                                                                        {row.activity.clone().map(
+                                                                                            |activity| {
+                                                                                                view! {
+                                                                                                    <span class="job-activity">
+                                                                                                        {activity}
+                                                                                                    </span>
+                                                                                                }
+                                                                                            },
+                                                                                        )}
+                                                                                        {row.stall_note(now).map(
+                                                                                            |note| {
+                                                                                                view! {
+                                                                                                    <span class="stall-note">
+                                                                                                        {note}
+                                                                                                    </span>
+                                                                                                }
+                                                                                            },
+                                                                                        )}
+                                                                                    </span>
+                                                                                    <span class="job-status">
+                                                                                        {row_status_label(&row)}
+                                                                                    </span>
+                                                                                </div>
+                                                                                <div
+                                                                                    class="progress-track job-progress"
+                                                                                    role="progressbar"
+                                                                                    aria-label="この曲の進み具合"
+                                                                                    aria-valuemin="0"
+                                                                                    aria-valuemax="100"
+                                                                                    aria-valuenow=format!(
+                                                                                        "{percent_value:.0}"
+                                                                                    )
+                                                                                >
+                                                                                    <div
+                                                                                        class="progress-bar"
+                                                                                        style=format!(
+                                                                                            "width: {percent_value:.0}%"
+                                                                                        )
+                                                                                    ></div>
+                                                                                </div>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    class="text-button job-cancel"
+                                                                                    on:click=move |_| {
+                                                                                        cancel_rows(
+                                                                                            vec![row_index],
+                                                                                        );
+                                                                                    }
+                                                                                >
+                                                                                    "この曲をキャンセル"
+                                                                                </button>
+                                                                            </li>
+                                                                        }
+                                                                    })
+                                                                    .collect_view()}
+                                                            </ul>
+                                                        </section>
+                                                    }
+                                                })}
+                                                <section
+                                                    class="all-jobs-section"
+                                                    aria-label="曲ごとの状態"
+                                                >
+                                                    <h2 class="section-label">"曲ごとの状態"</h2>
+                                                    <ul class="job-list">
+                                                        {all_rows
+                                                            .into_iter()
+                                                            .map(|row| {
+                                                                let row_index = row.index;
+                                                                let meta = meta_join(&[
+                                                                    row.uploader.clone(),
+                                                                    row.duration_seconds
+                                                                        .and_then(format_duration),
+                                                                ]);
+                                                                let failed =
+                                                                    row.status
+                                                                        == JobRowStatus::Failed;
+                                                                let failure_summary =
+                                                                    row.failure_summary();
+                                                                let detail = row.message.clone();
+                                                                let expanded =
+                                                                    expanded_failures
+                                                                        .get()
+                                                                        .contains(&row_index);
+                                                                view! {
+                                                                    <li
+                                                                        class="job-row"
+                                                                        class:failed=failed
+                                                                    >
+                                                                        <div class="job-row-main">
+                                                                            <span class="job-index">
+                                                                                {row_index + 1}
+                                                                            </span>
+                                                                            <span class="job-text">
+                                                                                <span class="job-row-title">
+                                                                                    {row.title.clone()}
+                                                                                </span>
+                                                                                {meta.map(|meta| {
+                                                                                    view! {
+                                                                                        <span class="job-meta">
+                                                                                            {meta}
+                                                                                        </span>
+                                                                                    }
+                                                                                })}
+                                                                                {failed.then(|| {
+                                                                                    view! {
+                                                                                        <span class="job-failure">
+                                                                                            {format!(
+                                                                                                "失敗: {}",
+                                                                                                failure_summary
+                                                                                                    .clone()
+                                                                                                    .unwrap_or_else(
+                                                                                                        || {
+                                                                                                            "失敗"
+                                                                                                                .to_owned()
+                                                                                                        },
+                                                                                                    )
+                                                                                            )}
+                                                                                        </span>
+                                                                                    }
+                                                                                })}
+                                                                            </span>
+                                                                            <span
+                                                                                class="job-status"
+                                                                                class:failed=failed
+                                                                            >
+                                                                                {row_status_label(&row)}
+                                                                            </span>
+                                                                        </div>
+                                                                        {failed.then(|| {
+                                                                            view! {
+                                                                                <div class="job-failure-actions">
+                                                                                    {detail.clone().map(
+                                                                                        |detail| {
+                                                                                            view! {
+                                                                                                <span>
+                                                                                                    <button
+                                                                                                        type="button"
+                                                                                                        class="text-button"
+                                                                                                        aria-expanded=expanded
+                                                                                                            .to_string()
+                                                                                                        on:click=move |_| {
+                                                                                                            expanded_failures
+                                                                                                                .update(
+                                                                                                                    |list| {
+                                                                                                                        if list.contains(
+                                                                                                                            &row_index,
+                                                                                                                        ) {
+                                                                                                                            list.retain(
+                                                                                                                                |index| {
+                                                                                                                                    *index
+                                                                                                                                        != row_index
+                                                                                                                                },
+                                                                                                                            );
+                                                                                                                        } else {
+                                                                                                                            list.push(
+                                                                                                                                row_index,
+                                                                                                                            );
+                                                                                                                        }
+                                                                                                                    },
+                                                                                                                );
+                                                                                                        }
+                                                                                                    >
+                                                                                                        {if expanded {
+                                                                                                            "詳しい理由を閉じる"
+                                                                                                        } else {
+                                                                                                            "詳しい理由"
+                                                                                                        }}
+                                                                                                    </button>
+                                                                                                    {expanded.then(
+                                                                                                        || {
+                                                                                                            view! {
+                                                                                                                <p class="failure-detail">
+                                                                                                                    {detail}
+                                                                                                                </p>
+                                                                                                            }
+                                                                                                        },
+                                                                                                    )}
+                                                                                                </span>
+                                                                                            }
+                                                                                        },
+                                                                                    )}
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        class="button secondary job-retry"
+                                                                                        disabled=has_pending_start
+                                                                                        on:click=move |_| {
+                                                                                            retry_row(row_index);
+                                                                                        }
+                                                                                    >
+                                                                                        "この曲を再試行"
+                                                                                    </button>
+                                                                                </div>
+                                                                            }
+                                                                        })}
+                                                                    </li>
+                                                                }
+                                                            })
+                                                            .collect_view()}
+                                                    </ul>
+                                                </section>
+                                                {action_buttons}
+                                                <p class="hint">
+                                                    {if tauri_mode {
+                                                        "曲ごとに状態を出しています。失敗した曲だけを再試行できます。"
+                                                    } else {
+                                                        "モック表示です。進捗はタイマーで進む疑似表示です。"
+                                                    }}
+                                                </p>
+                                            </div>
+                                        }
+                                            .into_any()
+                                    }
+                                }}
                             </section>
                         }
                             .into_any()
@@ -2089,21 +3109,35 @@ fn App() -> impl IntoView {
                                                 let title = entry
                                                     .title
                                                     .clone()
-                                                    .unwrap_or_else(|| "タイトル不明".to_owned());
+                                                    .filter(|title| !title.trim().is_empty())
+                                                    .or_else(|| {
+                                                        entry
+                                                            .output_path
+                                                            .as_deref()
+                                                            .and_then(|path| path.file_name())
+                                                            .map(|name| {
+                                                                name.to_string_lossy().into_owned()
+                                                            })
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        "ダウンロード".to_owned()
+                                                    });
                                                 let date = format_history_date(
                                                     entry.recorded_at_unix_seconds,
                                                 );
-                                                let size = entry.file_size_bytes.map_or_else(
-                                                    || "-".to_owned(),
-                                                    format_bytes,
-                                                );
+                                                let size = entry
+                                                    .file_size_bytes
+                                                    .map(format_bytes);
                                                 let kind = match entry.kind {
                                                     DownloadKind::Video => "動画",
                                                     DownloadKind::Audio => "音声",
                                                 };
                                                 let status = status_label(entry.status);
-                                                let failed = entry.status
-                                                    != HistoryStatus::Completed;
+                                                let failed = matches!(
+                                                    entry.status,
+                                                    HistoryStatus::Failed
+                                                        | HistoryStatus::Cancelled
+                                                );
                                                 view! {
                                                     <li class="history-item">
                                                         <span
@@ -2121,15 +3155,19 @@ fn App() -> impl IntoView {
                                                             <small class="history-meta">
                                                                 <span>{date}</span>
                                                                 <span>{kind}</span>
-                                                                <span>{size}</span>
+                                                                {size.map(|size| view! {
+                                                                    <span>{size}</span>
+                                                                })}
                                                             </small>
                                                         </span>
-                                                        <span
-                                                            class="status-text"
-                                                            class:failed=failed
-                                                        >
-                                                            {status}
-                                                        </span>
+                                                        {status.map(|status| view! {
+                                                            <span
+                                                                class="status-text"
+                                                                class:failed=failed
+                                                            >
+                                                                {status}
+                                                            </span>
+                                                        })}
                                                     </li>
                                                 }
                                             })
@@ -2307,6 +3345,43 @@ fn App() -> impl IntoView {
                                             }
                                         />
                                     </div>
+                                    <div class="setting-row">
+                                        <label class="setting-label" for="max-concurrent">
+                                            "同時に進める数"
+                                            <small>"1〜4。既定は1"</small>
+                                        </label>
+                                        <input
+                                            id="max-concurrent"
+                                            class="number-input"
+                                            type="number"
+                                            min="1"
+                                            max="4"
+                                            inputmode="numeric"
+                                            prop:value=move || max_concurrent.get()
+                                            on:input=move |ev| {
+                                                max_concurrent.set(event_target_value(&ev));
+                                            }
+                                        />
+                                    </div>
+                                    <div class="setting-row">
+                                        <label class="setting-label" for="idle-timeout">
+                                            "進みがないときに止めるまで"
+                                            <small>"秒。0で無制限、既定は180"</small>
+                                        </label>
+                                        <input
+                                            id="idle-timeout"
+                                            class="number-input"
+                                            type="number"
+                                            min="0"
+                                            max="86400"
+                                            inputmode="numeric"
+                                            prop:value=move || idle_timeout_seconds.get()
+                                            on:input=move |ev| {
+                                                idle_timeout_seconds
+                                                    .set(event_target_value(&ev));
+                                            }
+                                        />
+                                    </div>
                                 </div>
 
                                 <h2 class="section-label">"埋め込み"</h2>
@@ -2335,7 +3410,7 @@ fn App() -> impl IntoView {
                                         <span>{move || {
                                             let version = app_version.get();
                                             if version.is_empty() {
-                                                "-".to_owned()
+                                                String::new()
                                             } else {
                                                 version
                                             }
@@ -2421,19 +3496,21 @@ fn App() -> impl IntoView {
                                         </select>
                                     </div>
                                 </div>
-                                <div class="setting-rows">
-                                    <div class="setting-row">
-                                        <span class="setting-label">"yt-dlpの版"</span>
-                                        <span>{move || {
-                                            let version = yt_dlp_version.get();
-                                            if version.is_empty() {
-                                                "-".to_owned()
-                                            } else {
-                                                version
-                                            }
-                                        }}</span>
-                                    </div>
-                                </div>
+                                {move || {
+                                    let version = yt_dlp_version.get();
+                                    (!version.is_empty()).then(|| {
+                                        view! {
+                                            <div class="setting-rows">
+                                                <div class="setting-row">
+                                                    <span class="setting-label">
+                                                        "yt-dlpの版"
+                                                    </span>
+                                                    <span>{version}</span>
+                                                </div>
+                                            </div>
+                                        }
+                                    })
+                                }}
                                 <p class="hint">
                                     "Toribako（とりばこ） ・ ライセンスはGPL-3.0-onlyを予定しています。"
                                 </p>
@@ -2539,7 +3616,7 @@ fn App() -> impl IntoView {
                                                 .to_owned()
                                         } else {
                                             format!(
-                                                "ページの中に{}件見つかりました。形式と大きさを見て選んでください。",
+                                                "ページの中に{}件見つかりました。保存するものを選んでください。",
                                                 found.len()
                                             )
                                         }}
@@ -2569,20 +3646,14 @@ fn App() -> impl IntoView {
                                         let title = candidate
                                             .title
                                             .clone()
-                                            .unwrap_or_else(|| "名前不明のファイル".to_owned());
-                                        let format = candidate
-                                            .format
-                                            .clone()
-                                            .map_or_else(
-                                                || "形式不明".to_owned(),
-                                                |value| {
-                                                    if value.len() <= 5 {
-                                                        value.to_ascii_uppercase()
-                                                    } else {
-                                                        value
-                                                    }
-                                                },
-                                            );
+                                            .unwrap_or_else(|| "ファイル".to_owned());
+                                        let format = candidate.format.clone().map(|value| {
+                                            if value.len() <= 5 {
+                                                value.to_ascii_uppercase()
+                                            } else {
+                                                value
+                                            }
+                                        });
                                         let size = candidate_size_text(&candidate);
                                         view! {
                                             <button
@@ -2607,11 +3678,15 @@ fn App() -> impl IntoView {
                                                     <span class="choice-label candidate-title">
                                                         {title}
                                                     </span>
-                                                    <span class="choice-description">
-                                                        {format}
-                                                    </span>
+                                                    {format.map(|format| view! {
+                                                        <span class="choice-description">
+                                                            {format}
+                                                        </span>
+                                                    })}
                                                 </span>
-                                                <span class="choice-size">{size}</span>
+                                                {size.map(|size| view! {
+                                                    <span class="choice-size">{size}</span>
+                                                })}
                                                 <span class="choice-check">
                                                     <Icon paths=ICON_CHECK />
                                                 </span>
@@ -2625,7 +3700,7 @@ fn App() -> impl IntoView {
                                     type="button"
                                     class="button primary wide sheet-download"
                                     disabled=move || {
-                                        running.get() || selected_candidate.get().is_none()
+                                        job_rows.get().summary().is_active() || selected_candidate.get().is_none()
                                     }
                                     on:click=start_download
                                 >
@@ -2657,14 +3732,8 @@ fn App() -> impl IntoView {
                 }
                 info.get().map(|media| {
                     let title = media.display_title().to_owned();
-                    let uploader = media
-                        .uploader_or_channel()
-                        .unwrap_or("投稿者不明")
-                        .to_owned();
-                    let duration = media
-                        .duration_seconds
-                        .and_then(format_duration)
-                        .unwrap_or_else(|| "-".to_owned());
+                    let uploader = media.uploader_or_channel().map(str::to_owned);
+                    let duration = media.duration_seconds.and_then(format_duration);
                     let thumbnail_url = media.thumbnail.clone();
                     let entries = media.entries.clone();
                     let entry_count = entries.len();
@@ -2674,6 +3743,8 @@ fn App() -> impl IntoView {
                         .map(|item| estimated_size(&media, item))
                         .collect();
                     let formats = media.formats.clone();
+                    let entry_durations: Vec<Option<f64>> =
+                        entries.iter().map(|entry| entry.duration_seconds).collect();
                     view! {
                         <div
                             class="sheet-backdrop"
@@ -2714,13 +3785,16 @@ fn App() -> impl IntoView {
                                     </div>
                                     <div class="sheet-media-text">
                                         <h2>{title}</h2>
-                                        <p>
-                                            {if is_playlist {
-                                                format!("プレイリスト ・ {entry_count}件 ・ {uploader}")
-                                            } else {
-                                                format!("{uploader} ・ {duration}")
-                                            }}
-                                        </p>
+                                        {meta_join(&if is_playlist {
+                                            vec![
+                                                Some("プレイリスト".to_owned()),
+                                                Some(format!("{entry_count}件")),
+                                                uploader.clone(),
+                                            ]
+                                        } else {
+                                            vec![uploader.clone(), duration.clone()]
+                                        })
+                                        .map(|meta| view! { <p>{meta}</p> })}
                                     </div>
                                     <button
                                         type="button"
@@ -2785,14 +3859,14 @@ fn App() -> impl IntoView {
                                                         let entry_title = entry
                                                             .display_title()
                                                             .to_owned();
-                                                        let entry_uploader = entry
-                                                            .uploader_or_channel()
-                                                            .unwrap_or("投稿者不明")
-                                                            .to_owned();
-                                                        let entry_duration = entry
-                                                            .duration_seconds
-                                                            .and_then(format_duration)
-                                                            .unwrap_or_else(|| "-".to_owned());
+                                                        let entry_meta = meta_join(&[
+                                                            entry
+                                                                .uploader_or_channel()
+                                                                .map(str::to_owned),
+                                                            entry
+                                                                .duration_seconds
+                                                                .and_then(format_duration),
+                                                        ]);
                                                         view! {
                                                             <label class="playlist-row">
                                                                 <input
@@ -2830,11 +3904,11 @@ fn App() -> impl IntoView {
                                                                     <span class="playlist-title">
                                                                         {entry_title}
                                                                     </span>
-                                                                    <span class="playlist-meta">
-                                                                        {format!(
-                                                                            "{entry_uploader} ・ {entry_duration}",
-                                                                        )}
-                                                                    </span>
+                                                                    {entry_meta.map(|meta| view! {
+                                                                        <span class="playlist-meta">
+                                                                            {meta}
+                                                                        </span>
+                                                                    })}
                                                                 </span>
                                                             </label>
                                                         }
@@ -2854,6 +3928,12 @@ fn App() -> impl IntoView {
                                     }
                                 })}
 
+                                <h3 class="sheet-section-label">"画質・音声"</h3>
+                                {is_playlist.then(|| view! {
+                                    <p class="hint sheet-section-note">
+                                        "大きさは保存を始めるときに分かります。ここでは画質と音声の種類だけ選んでください。"
+                                    </p>
+                                })}
                                 <div
                                     class="quality-list"
                                     role="radiogroup"
@@ -2863,10 +3943,11 @@ fn App() -> impl IntoView {
                                         .into_iter()
                                         .zip(sizes)
                                         .map(|(item, size)| {
-                                            let size_text = size.map_or_else(
-                                                || "不明".to_owned(),
-                                                format_bytes,
-                                            );
+                                            let size_text = if is_playlist {
+                                                None
+                                            } else {
+                                                size.map(format_bytes)
+                                            };
                                             view! {
                                                 <button
                                                     type="button"
@@ -2886,7 +3967,11 @@ fn App() -> impl IntoView {
                                                             {item.description()}
                                                         </span>
                                                     </span>
-                                                    <span class="choice-size">{size_text}</span>
+                                                    {size_text.map(|size_text| view! {
+                                                        <span class="choice-size">
+                                                            {size_text}
+                                                        </span>
+                                                    })}
                                                     <span class="choice-check">
                                                         <Icon paths=ICON_CHECK />
                                                     </span>
@@ -2896,6 +3981,7 @@ fn App() -> impl IntoView {
                                         .collect_view()}
                                 </div>
 
+                                <h3 class="sheet-section-label">"埋め込み"</h3>
                                 <div class="sheet-toggles">
                                     <Toggle
                                         label="字幕を埋め込む"
@@ -2916,17 +4002,20 @@ fn App() -> impl IntoView {
                                             .into_iter()
                                             .map(|format| {
                                                 let label = human_format_label(&format);
-                                                let size = format
-                                                    .size_bytes().map_or_else(|| "-".to_owned(), format_bytes);
-                                                let id = format
-                                                    .format_id
-                                                    .clone()
-                                                    .unwrap_or_default();
+                                                let size =
+                                                    format.size_bytes().map(format_bytes);
+                                                let id = format.format_id.clone();
                                                 view! {
                                                     <li>
                                                         <span>{label}</span>
-                                                        <span class="format-id">{id}</span>
-                                                        <span class="format-size">{size}</span>
+                                                        {id.map(|id| view! {
+                                                            <span class="format-id">{id}</span>
+                                                        })}
+                                                        {size.map(|size| view! {
+                                                            <span class="format-size">
+                                                                {size}
+                                                            </span>
+                                                        })}
                                                     </li>
                                                 }
                                             })
@@ -2939,7 +4028,7 @@ fn App() -> impl IntoView {
                                         type="button"
                                         class="button primary wide sheet-download"
                                         disabled=move || {
-                                            running.get()
+                                            job_rows.get().summary().is_active()
                                                 || (is_playlist
                                                     && !playlist_selected
                                                         .get()
@@ -2971,14 +4060,39 @@ fn App() -> impl IntoView {
                                         view! {
                                             <p class="sheet-footer-hint">
                                                 {move || {
-                                                    if playlist_selected
-                                                        .get()
+                                                    let selected_flags = playlist_selected.get();
+                                                    let selected = selected_flags
                                                         .iter()
-                                                        .any(|selected| *selected)
-                                                    {
-                                                        "選んだものだけを保存します。"
-                                                    } else {
+                                                        .filter(|selected| **selected)
+                                                        .count();
+                                                    if selected == 0 {
                                                         "保存するものを1件以上選んでください。"
+                                                            .to_owned()
+                                                    } else {
+                                                        let known: Vec<f64> = selected_flags
+                                                            .iter()
+                                                            .zip(entry_durations.iter())
+                                                            .filter(|(flag, _)| **flag)
+                                                            .filter_map(|(_, duration)| *duration)
+                                                            .collect();
+                                                        let total = known.iter().sum::<f64>();
+                                                        match format_duration(total) {
+                                                            Some(total_text)
+                                                                if known.len() == selected =>
+                                                            {
+                                                                format!(
+                                                                    "{selected}件・合計{total_text}。選んだものだけを保存します。"
+                                                                )
+                                                            }
+                                                            Some(total_text) if !known.is_empty() => {
+                                                                format!(
+                                                                    "{selected}件・長さが分かる分の合計{total_text}。選んだものだけを保存します。"
+                                                                )
+                                                            }
+                                                            _ => format!(
+                                                                "{selected}件。選んだものだけを保存します。"
+                                                            ),
+                                                        }
                                                     }
                                                 }}
                                             </p>

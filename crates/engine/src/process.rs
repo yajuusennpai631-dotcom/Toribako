@@ -66,9 +66,12 @@ pub struct ProcessResult {
 }
 
 /// リモート由来の文字列から、端末エスケープ等の制御文字を取り除き、
-/// 長すぎる場合は切り詰める（security-review.mdのS4対策）。
+/// URL・署名・認証情報らしい部分を伏せ、長すぎる場合は切り詰める
+/// （security-review.mdのS4対策）。画面・履歴・ログへ署名付きURLを
+/// そのまま残さないための守り。
 #[must_use]
 pub fn sanitize_message(text: &str) -> String {
+    let text = &seal_rust_core::mask_sensitive_text(text);
     let cleaned: String = text
         .chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
@@ -531,6 +534,15 @@ mod tests {
         );
         assert!(is_info_request(&["--dump-single-json".to_owned()]));
         assert!(!is_info_request(&["--newline".to_owned()]));
+    }
+
+    #[test]
+    fn sanitize_masks_signed_urls() {
+        let cleaned = sanitize_message(
+            "ERROR: unable to download https://cdn.example.com/a.mp4?token=secret123&expire=999",
+        );
+        assert!(!cleaned.contains("cdn.example.com"), "{cleaned}");
+        assert!(!cleaned.contains("secret123"), "{cleaned}");
     }
 
     #[test]

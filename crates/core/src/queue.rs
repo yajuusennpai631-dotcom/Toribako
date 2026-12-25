@@ -185,6 +185,23 @@ impl DownloadQueue {
         }
     }
 
+    /// 終了済みジョブをキューから取り除く。
+    /// 履歴は別に残るため、終わったジョブを溜め続ける必要はない。
+    /// 取り除いたらtrue。
+    pub fn remove_finished(&mut self, id: u64) -> bool {
+        let before = self.jobs.len();
+        self.jobs
+            .retain(|job| !(job.id == id && job.state.is_finished()));
+        self.jobs.len() != before
+    }
+
+    /// 終了済みジョブをすべて取り除き、件数を返す。
+    pub fn prune_finished(&mut self) -> usize {
+        let before = self.jobs.len();
+        self.jobs.retain(|job| !job.state.is_finished());
+        before - self.jobs.len()
+    }
+
     #[must_use]
     pub fn summary(&self) -> QueueSummary {
         let mut summary = QueueSummary::default();
@@ -296,6 +313,26 @@ mod tests {
             queue.job(id).map(|job| &job.state),
             Some(&DownloadState::Cancelled)
         );
+    }
+
+    #[test]
+    fn finished_jobs_are_pruned() {
+        let mut queue = DownloadQueue::new(1);
+        let first = queue.enqueue(request("a"));
+        let second = queue.enqueue(request("b"));
+        assert_eq!(queue.start_next(), vec![first]);
+        // 実行中・待機中は取り除かない。
+        assert!(!queue.remove_finished(first));
+        assert!(!queue.remove_finished(second));
+        queue.finish(first, true, None);
+        assert!(queue.remove_finished(first));
+        assert_eq!(queue.jobs().len(), 1);
+        // 次のジョブは通常どおり始まる。
+        assert_eq!(queue.start_next(), vec![second]);
+        queue.fail(second, "失敗");
+        assert_eq!(queue.prune_finished(), 1);
+        assert_eq!(queue.jobs(), []);
+        assert!(queue.summary().is_idle());
     }
 
     #[test]

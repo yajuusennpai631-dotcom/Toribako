@@ -1,6 +1,6 @@
 //! すずめ便（Suzumebin）: Toribako専用の高速ダウンロードエンジン。
 //!
-//! mkとClaudeの試作rdl（直接リンクの複数接続分割ダウンロード）を土台に、
+//! 開発者とClaudeの試作rdl（直接リンクの複数接続分割ダウンロード）を土台に、
 //! Toribakoのコアへ合わせて書き直し、再開・リトライ・一時停止・速度制限・
 //! SHA-256確認を足した。表示名は「すずめ便（Suzumebin）」で、
 //! アイコンの雀が再生マークを運ぶイメージに由来する。
@@ -33,8 +33,9 @@
 //! 指紋・サイズ・ETagが合わない場合は、混ぜて壊さないため再開を拒否する。
 //!
 //! - 成功: `.part` を本来の名前へ変え、状態ファイルを消す
-//! - キャンセル: `.part` と状態ファイルを消す
-//! - 失敗（切断など）: `.part` と状態ファイルを残し、次回同じ保存先で再開できる
+//! - キャンセル（利用者の操作）: `.part` と状態ファイルを消す
+//! - 時間切れ・失敗（切断など）: `.part` と状態ファイルを残し、
+//!   次回同じ保存先で再開できる。時間切れはキャンセルと区別する
 //! - SHA-256不一致: 壊れた再開を避けるため `.part` と状態ファイルを消す
 //! - Range非対応サーバーでは単一取得になり、失敗時の再開は最初からやり直す
 
@@ -69,6 +70,9 @@ const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 pub struct DirectControl {
     cancelled: AtomicBool,
     paused: AtomicBool,
+    /// 時間切れで止めたかどうか。利用者のキャンセルと区別し、
+    /// `.part` を残して再試行・再開できるようにするため。
+    timed_out: AtomicBool,
 }
 
 impl DirectControl {
@@ -80,6 +84,18 @@ impl DirectControl {
     /// キャンセルする。`.part` と状態ファイルは消える。
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// 時間切れで止める。キャンセルとは区別され、
+    /// `.part` と状態ファイルは再開用に残る。
+    pub fn cancel_for_timeout(&self) {
+        self.timed_out.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn is_timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::SeqCst)
     }
 
     /// 一時停止する。読み取りを止めて待つ。状態ファイルは残るため、
@@ -259,6 +275,9 @@ pub struct DirectDownloadResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectError {
     Cancelled,
+    /// 時間切れで止めた。利用者のキャンセルとは区別し、
+    /// 失敗として再試行できる扱いにする。
+    TimedOut,
     Message(String),
 }
 
@@ -272,6 +291,7 @@ impl fmt::Display for DirectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => write!(f, "キャンセルしました"),
+            Self::TimedOut => write!(f, "タイムアウトしたため、ダウンロードを止めました"),
             Self::Message(text) => write!(f, "{text}"),
         }
     }
@@ -1475,6 +1495,11 @@ pub fn download_direct(
 
     let bytes = match outcome {
         Ok(bytes) => bytes,
+        Err(DirectError::Cancelled) if control.is_timed_out() => {
+            // 時間切れは失敗として扱い、.partと状態を残して
+            // 再試行で続きから取得できるようにする。
+            return Err(DirectError::TimedOut);
+        }
         Err(DirectError::Cancelled) => {
             remove_part_and_state(&paths);
             return Err(DirectError::Cancelled);
@@ -1960,6 +1985,73 @@ mod tests {
         assert!(!dir.join("big.mp4.part").exists());
         assert!(!dir.join("big.mp4.part.json").exists());
         assert!(!dir.join("big.mp4").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timeout_keeps_part_and_state_for_retry() {
+        // 時間切れはキャンセルと区別し、途中ファイルを残す。
+        // 再試行（新しい操作ハンドル）で続きから完了できる。
+        let data = Arc::new(test_data(400_000));
+        let server_data = Arc::clone(&data);
+        let server = start_server(move |request, stream| {
+            if let Some((start, end)) = request.range {
+                let end = end.min(server_data.len() as u64 - 1);
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                    server_data.len(),
+                    end - start + 1
+                );
+                if stream.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                let mut offset = start as usize;
+                while offset <= end as usize {
+                    let chunk_end = (offset + 4096).min(end as usize + 1);
+                    if stream.write_all(&server_data[offset..chunk_end]).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                    offset = chunk_end;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+        let dir = temp_dir("timeout");
+        let control = DirectControl::new();
+        let timeout_control = Arc::clone(&control);
+        let mut stopped = false;
+        let error = download_direct(
+            &format!("{}/big.mp4", server.base_url),
+            &dir,
+            "big.mp4",
+            &local_options(),
+            &control,
+            &mut |progress| {
+                if !stopped && progress.downloaded_bytes > 0 {
+                    stopped = true;
+                    timeout_control.cancel_for_timeout();
+                }
+            },
+        )
+        .expect_err("timed out");
+        assert_eq!(error, DirectError::TimedOut);
+        assert!(dir.join("big.mp4.part").exists(), "途中ファイルが残る");
+        assert!(dir.join("big.mp4.part.json").exists(), "状態が残る");
+        assert!(!dir.join("big.mp4").exists());
+
+        // 再試行で完了できる。
+        let retry_control = DirectControl::new();
+        let result = download_direct(
+            &format!("{}/big.mp4", server.base_url),
+            &dir,
+            "big.mp4",
+            &local_options(),
+            &retry_control,
+            &mut |_| {},
+        )
+        .expect("retry succeeds");
+        assert_eq!(fs::read(&result.path).expect("file"), *data);
         let _ = fs::remove_dir_all(dir);
     }
 

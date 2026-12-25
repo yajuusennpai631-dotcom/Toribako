@@ -1,6 +1,6 @@
 //! Toribako（とりばこ）デスクトップアプリ本体。
 //!
-//! 表示名Toribakoはmkが候補から選んだ採用方向で、同名・商標・ストア等の
+//! 表示名Toribakoは候補から選んだ採用方向で、同名・商標・ストア等の
 //! 確認は公開前に必要。identifierも暫定（`dev.toribako.provisional`）。
 //!
 //! 画面（Leptos）とはTauriコマンドと進捗イベントでつながる。
