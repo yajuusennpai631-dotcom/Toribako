@@ -21,8 +21,6 @@ Sealの名前は使わない。内部コードネームは `seal-rust` のまま
   再生マークを運ぶイメージ。mkとClaudeの試作rdlを土台にした
 - ライセンスはGPL-3.0-only
 
-詳しい計画は [PLAN.md](PLAN.md)、デザイン方針は [DESIGN.md](DESIGN.md) を参照。
-
 ## 現在の状態
 
 - `crates/core`: URL検証、安全固定引数（`--ignore-config` 等）を含む

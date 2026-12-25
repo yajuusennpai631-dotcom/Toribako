@@ -1,0 +1,31 @@
+[package]
+name = "seal-rust-app"
+version = "0.1.6"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Toribako desktop app (Tauri 2 + Leptos), Seal Rust reimplementation"
+publish = false
+
+[lib]
+name = "seal_rust_app"
+path = "src/lib.rs"
+# Androidでは共有ライブラリとして読み込まれるため、Tauriの決まりに合わせる。
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "toribako"
+path = "src/main.rs"
+
+[dependencies]
+seal-rust-core = { path = "../core" }
+seal-rust-engine = { path = "../engine" }
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[lints]
+workspace = true
