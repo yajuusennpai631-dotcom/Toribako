@@ -1,0 +1,24 @@
+[package]
+name = "seal-rust-ui"
+version = "0.1.5"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Toribako Leptos frontend (Seal Rust reimplementation)"
+publish = false
+
+# 画面本体はwasm32でのみビルドする。
+# ホスト向けのcargo test --workspaceを壊さないため、依存もwasm側に寄せる。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+seal-rust-core = { path = "../core" }
+leptos = { workspace = true, features = ["csr"] }
+gloo-timers = { workspace = true, features = ["futures"] }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+wasm-bindgen-futures.workspace = true
+serde-wasm-bindgen.workspace = true
+
+[lints]
+workspace = true
