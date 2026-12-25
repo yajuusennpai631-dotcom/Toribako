@@ -1,0 +1,23 @@
+[package]
+name = "seal-rust-engine"
+version = "0.1.6"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "yt-dlp process engine for Toribako (Seal Rust reimplementation)"
+publish = false
+
+[dependencies]
+seal-rust-core = { path = "../core", features = ["direct-download"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+ndk-context.workspace = true
+
+[lints]
+workspace = true
