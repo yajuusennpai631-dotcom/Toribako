@@ -11,18 +11,19 @@
 //! 進める疑似実行になる。どちらも状態遷移はコアの型を通す。
 
 use crate::tauri::{
-    focus_selector, invoke, is_tauri, listen_progress, listen_update_progress, mock_flag,
-    on_escape_key, on_resume, read_clipboard_text, set_theme_attribute, AppInfo, DownloadCandidate,
-    HistoryPage, SettingsResponse, UpdateInfo,
+    focus_selector, invoke, is_tauri, listen_progress, listen_update_progress,
+    listen_ytdlp_update_progress, mock_flag, on_escape_key, on_resume, read_clipboard_text,
+    set_theme_attribute, AppInfo, DownloadCandidate, HistoryPage, SettingsResponse, UpdateInfo,
+    YtDlpUpdateState,
 };
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use seal_rust_core::{
-    build_download_args, extract_first_url, format_duration, format_unix_seconds_utc,
-    parse_media_info, validate_url, DownloadHistoryEntry, DownloadKind, DownloadRequest,
-    HistoryStatus, JobEventInput, JobRow, JobRowSeed, JobRowStatus, JobRows, MediaFormat,
-    MediaInfo, Quality, StallPanel,
+    build_download_args, duplicate_playlist_positions, extract_first_url, format_duration,
+    format_unix_seconds_utc, parse_media_info, preserve_playlist_selection, validate_url,
+    DownloadHistoryEntry, DownloadKind, DownloadRequest, HistoryStatus, JobEventInput, JobRow,
+    JobRowSeed, JobRowStatus, JobRows, MediaFormat, MediaInfo, Quality, StallPanel,
 };
 use std::path::PathBuf;
 
@@ -132,7 +133,8 @@ const MOCK_PLAYLIST_JSON: &str = r#"{
     {"id": "mock-song-12", "title": "曲 12 — サンプルタイトル", "artist": "モックアーティスト", "duration": 254, "url": "https://example.com/watch?v=mock-song-12"},
     {"id": "mock-song-13", "title": "曲 13 — サンプルタイトル", "artist": "モックアーティスト", "duration": 271, "url": "https://example.com/watch?v=mock-song-13"},
     {"id": "mock-song-14", "title": "曲 14 — サンプルタイトル", "artist": "モックアーティスト", "duration": 288, "url": "https://example.com/watch?v=mock-song-14"},
-    {"id": "mock-song-15", "title": "曲 15 — サンプルタイトル", "artist": "モックアーティスト", "duration": 305, "url": "https://example.com/watch?v=mock-song-15"}
+    {"id": "mock-song-15", "title": "曲 15 — サンプルタイトル", "artist": "モックアーティスト", "duration": 305, "url": "https://example.com/watch?v=mock-song-15"},
+    {"id": "mock-song-1", "title": "曲 1 — サンプルタイトル", "artist": "モックアーティスト", "duration": 197, "url": "https://example.com/watch?v=mock-song-1"}
   ]
 }"#;
 
@@ -151,6 +153,57 @@ fn downloader_label(value: &str) -> &'static str {
         "aria2c" => "aria2c",
         "suzumebin" => "すずめ便",
         _ => "標準",
+    }
+}
+
+fn stage_label(stage: &str) -> &'static str {
+    match stage {
+        "explore" => "ページを調べています",
+        "info" => "情報を取得しています",
+        "fallback" => "標準の方法へ切り替えています",
+        "download" => "ダウンロードしています",
+        "process" => "仕上げています",
+        "queued" => "待機しています",
+        _ => "進めています",
+    }
+}
+
+fn row_stage_text(row: &JobRow) -> Option<String> {
+    meta_join(&[
+        row.stage
+            .as_deref()
+            .map(|stage| stage_label(stage).to_owned()),
+        row.stage_deadline_seconds
+            .map(|seconds| format!("この段階は最大{seconds}秒で、過ぎると自動で次へ進みます")),
+        row.elapsed_seconds
+            .map(|seconds| format!("経過{}", format_elapsed(seconds))),
+        row.wait_reason.clone(),
+    ])
+}
+
+fn ytdlp_source_label(source: &str) -> &'static str {
+    match source {
+        "bundled" => "同梱版",
+        "updated" => "更新済み",
+        "previous" => "前の版",
+        _ => "由来不明",
+    }
+}
+
+fn mock_ytdlp_state() -> YtDlpUpdateState {
+    YtDlpUpdateState {
+        current_version: Some("2025.11.12".to_owned()),
+        source: "bundled".to_owned(),
+        bundled_version: "2025.11.12".to_owned(),
+        channel: "stable".to_owned(),
+        latest_version: Some("2026.12.12".to_owned()),
+        last_checked_at_unix_seconds: Some(1_798_122_600),
+        update_available: true,
+        previous_version: None,
+        has_previous: false,
+        supported: true,
+        signature_verification: true,
+        message: None,
     }
 }
 
@@ -252,6 +305,7 @@ fn format_elapsed(seconds: u64) -> String {
 
 /// モックの初期ジョブ行。`?mock=jobs` で15件の複数表示、
 /// `?mock=stall` で停滞パネルを確認できる。
+#[allow(clippy::too_many_lines)]
 fn mock_job_rows() -> JobRows {
     let now = now_ms();
     let mut rows = JobRows::new();
@@ -284,18 +338,49 @@ fn mock_job_rows() -> JobRows {
         rows.apply_event(
             JobEventInput {
                 job_id: 4,
+                status: "fetching_info".to_owned(),
+                downloader: Some("suzumebin".to_owned()),
+                activity: Some("情報を取得中（抽出中）".to_owned()),
+                stage: Some("info".to_owned()),
+                stage_deadline_seconds: Some(60),
+                elapsed_seconds: Some(if mock_flag("stall") { 61 } else { 12 }),
+                ..JobEventInput::default()
+            },
+            active_at,
+        );
+        rows.apply_event(
+            JobEventInput {
+                job_id: 5,
                 status: "downloading".to_owned(),
                 percent: Some(42.0),
                 total: Some("約8MB".to_owned()),
                 speed: Some("1.2MB/s".to_owned()),
                 eta: Some("00:04".to_owned()),
-                downloader: Some("aria2c".to_owned()),
+                downloader: Some("suzumebin".to_owned()),
                 connections: Some(4),
                 activity: Some("ダウンロード中".to_owned()),
+                stage: Some("download".to_owned()),
+                elapsed_seconds: Some(18),
                 ..JobEventInput::default()
             },
-            active_at,
+            now.saturating_sub(1_000),
         );
+        for job_id in 6..=15 {
+            rows.apply_event(
+                JobEventInput {
+                    job_id,
+                    status: "queued".to_owned(),
+                    activity: Some("待機中".to_owned()),
+                    stage: Some("queued".to_owned()),
+                    wait_reason: Some(
+                        "同時に進める数（2件）の枠が空くまで待っています。終わり次第、自動で始まります"
+                            .to_owned(),
+                    ),
+                    ..JobEventInput::default()
+                },
+                now.saturating_sub(1_000),
+            );
+        }
         rows.observe(now);
         rows
     } else {
@@ -318,6 +403,8 @@ fn mock_job_rows() -> JobRows {
                 speed: Some("8.4MB/s".to_owned()),
                 eta: Some("00:09".to_owned()),
                 activity: Some("ダウンロード中".to_owned()),
+                stage: Some("download".to_owned()),
+                elapsed_seconds: Some(12),
                 ..JobEventInput::default()
             },
             now.saturating_sub(1_000),
@@ -599,8 +686,9 @@ fn App() -> impl IntoView {
     let aria2c_connections = RwSignal::new("4".to_owned());
     let direct_connections = RwSignal::new("4".to_owned());
     let direct_speed_limit_kib = RwSignal::new(String::new());
-    // 同時実行数（1〜4、既定1）と、進みがないときに止めるまでの秒数。
-    let max_concurrent = RwSignal::new("1".to_owned());
+    // 同時実行数（1〜4、既定2）と、進みがないときに止めるまでの秒数。
+    let max_concurrent = RwSignal::new("2".to_owned());
+    let starting_download = RwSignal::new(false);
     let idle_timeout_seconds = RwSignal::new("180".to_owned());
 
     // ジョブ行モデル。開始ボタンを押した瞬間に選択項目から全行を作り、
@@ -628,7 +716,7 @@ fn App() -> impl IntoView {
     let app_version = RwSignal::new(if tauri_mode {
         String::new()
     } else {
-        "0.1.7（モック）".to_owned()
+        "0.1.9（モック）".to_owned()
     });
     let yt_dlp_version = RwSignal::new(String::new());
     // 設定はJSONのまま保持し、保存時に知らない項目を落とさない。
@@ -644,7 +732,7 @@ fn App() -> impl IntoView {
     let latest_version = RwSignal::new(if tauri_mode || mock_no_update {
         Option::<String>::None
     } else {
-        Some("0.1.8".to_owned())
+        Some("0.1.10".to_owned())
     });
     let update_notes = RwSignal::new(Option::<String>::None);
     let update_banner = RwSignal::new(!tauri_mode && !mock_no_update);
@@ -654,6 +742,18 @@ fn App() -> impl IntoView {
     let update_ready = RwSignal::new(false);
     let update_message = RwSignal::new(Option::<String>::None);
     let update_path = RwSignal::new(Option::<String>::None);
+    // yt-dlp更新。自動確認は12時間間隔で知らせるだけにし、
+    // 自動インストールはしない。
+    let ytdlp_state = RwSignal::new(if tauri_mode {
+        None
+    } else {
+        Some(mock_ytdlp_state())
+    });
+    let ytdlp_channel = RwSignal::new("stable".to_owned());
+    let ytdlp_busy = RwSignal::new(false);
+    let ytdlp_progress = RwSignal::new(Option::<String>::None);
+    let ytdlp_percent = RwSignal::new(Option::<f64>::None);
+    let ytdlp_message = RwSignal::new(Option::<String>::None);
 
     // 停滞判定と生存確認表示のため、1秒ごとに時刻を進める。
     spawn_local(async move {
@@ -694,6 +794,9 @@ fn App() -> impl IntoView {
                         total_jobs: event.total_jobs,
                         activity: event.activity,
                         elapsed_seconds: event.elapsed_seconds,
+                        stage: event.stage,
+                        stage_deadline_seconds: event.stage_deadline_seconds,
+                        wait_reason: event.wait_reason,
                     },
                     now_ms(),
                 );
@@ -797,10 +900,46 @@ fn App() -> impl IntoView {
                         theme.set(value);
                     }
                     update_check_enabled.set(flag("update_check_enabled", true));
+                    ytdlp_channel.set(match text("ytdlp_channel").as_deref() {
+                        Some("nightly") => "nightly".to_owned(),
+                        _ => "stable".to_owned(),
+                    });
                     if !response.warnings.is_empty() {
                         notice.set(Some(response.warnings.join(" / ")));
                     }
                     saved_settings.set(Some(settings));
+                    // yt-dlpの現在版を読み、自動確認が有効なら
+                    // 12時間間隔の確認を頼む。知らせるだけで入れ替えない。
+                    spawn_local(async move {
+                        if let Ok(state) =
+                            invoke::<YtDlpUpdateState>("ytdlp_state", serde_json::json!({})).await
+                        {
+                            ytdlp_channel.set(state.channel.clone());
+                            if let Some(version) = &state.current_version {
+                                yt_dlp_version.set(version.clone());
+                            }
+                            ytdlp_state.set(Some(state));
+                        }
+                        if update_check_enabled.get_untracked() {
+                            if let Ok(state) = invoke::<YtDlpUpdateState>(
+                                "check_ytdlp_update",
+                                serde_json::json!({"force": false}),
+                            )
+                            .await
+                            {
+                                let available = state.update_available;
+                                let latest = state.latest_version.clone();
+                                ytdlp_channel.set(state.channel.clone());
+                                ytdlp_state.set(Some(state));
+                                if available {
+                                    notice.set(Some(format!(
+                                        "yt-dlpの新しい版{}があります。設定から更新できます。",
+                                        latest.as_deref().unwrap_or("")
+                                    )));
+                                }
+                            }
+                        }
+                    });
                     // 起動時の自動確認。新しい版があるときだけ控えめに
                     // 知らせ、失敗したときは何も出さない。
                     if update_check_enabled.get_untracked() {
@@ -905,6 +1044,45 @@ fn App() -> impl IntoView {
             }
         });
     }
+    if tauri_mode {
+        listen_ytdlp_update_progress(move |progress| {
+            let label = match progress.status.as_str() {
+                "checking" => "yt-dlpの最新版を確認しています",
+                "verifying" => "署名とチェックサムを確かめています",
+                "downloading" => "yt-dlpを取得しています",
+                "installing" => "yt-dlpを入れ替えて動作を確かめています",
+                "completed" => "yt-dlpの更新が終わりました",
+                "failed" => "yt-dlpの更新に失敗しました",
+                _ => "yt-dlpを更新しています",
+            };
+            ytdlp_progress.set(Some(match (&progress.message, &progress.version) {
+                (Some(message), Some(version)) => format!("{message}（{version}）"),
+                (Some(message), None) => message.clone(),
+                (None, Some(version)) => format!("{label}（{version}）"),
+                (None, None) => label.to_owned(),
+            }));
+            ytdlp_percent.set(progress.percent.map(|value| value.clamp(0.0, 100.0)));
+            if matches!(progress.status.as_str(), "completed" | "failed") {
+                ytdlp_busy.set(false);
+                if progress.status == "failed" {
+                    ytdlp_message.set(progress.message);
+                }
+                spawn_local(async move {
+                    if let Ok(state) =
+                        invoke::<YtDlpUpdateState>("ytdlp_state", serde_json::json!({})).await
+                    {
+                        if let Some(version) = &state.current_version {
+                            yt_dlp_version.set(version.clone());
+                        }
+                        ytdlp_channel.set(state.channel.clone());
+                        ytdlp_state.set(Some(state));
+                    }
+                });
+            } else {
+                ytdlp_busy.set(true);
+            }
+        });
+    }
     if mock_update_downloading {
         update_downloading.set(true);
         update_percent.set(42.0);
@@ -962,14 +1140,14 @@ fn App() -> impl IntoView {
         spawn_local(async move {
             TimeoutFuture::new(600).await;
             if mock_no_update {
-                latest_version.set(Some("0.1.7".to_owned()));
+                latest_version.set(Some("0.1.9".to_owned()));
                 update_available.set(false);
                 update_message.set(Some("今の版が最新です（モック）。".to_owned()));
             } else {
-                latest_version.set(Some("0.1.8".to_owned()));
+                latest_version.set(Some("0.1.10".to_owned()));
                 update_available.set(true);
                 update_banner.set(true);
-                update_message.set(Some("新しい版 0.1.8 があります（モック）。".to_owned()));
+                update_message.set(Some("新しい版 0.1.10 があります（モック）。".to_owned()));
             }
             update_checking.set(false);
         });
@@ -1042,6 +1220,259 @@ fn App() -> impl IntoView {
         notice.set(Some(
             "モック表示のため、インストール画面は開きません。".to_owned(),
         ));
+    };
+
+    // yt-dlp更新の操作。実行中・待機中ダウンロードがある間は
+    // 入れ替え系を止める（エンジン側でも同じ確認をする）。
+    let apply_ytdlp_state = move |state: YtDlpUpdateState| {
+        ytdlp_channel.set(state.channel.clone());
+        if let Some(version) = &state.current_version {
+            yt_dlp_version.set(version.clone());
+        }
+        if let Some(message) = &state.message {
+            ytdlp_message.set(Some(message.clone()));
+        }
+        ytdlp_state.set(Some(state));
+    };
+    let check_ytdlp_action = move |_| {
+        if ytdlp_busy.get() {
+            return;
+        }
+        ytdlp_busy.set(true);
+        ytdlp_percent.set(None);
+        ytdlp_progress.set(Some("yt-dlpの最新版を確認しています…".to_owned()));
+        ytdlp_message.set(None);
+        if tauri_mode {
+            spawn_local(async move {
+                match invoke::<YtDlpUpdateState>(
+                    "check_ytdlp_update",
+                    serde_json::json!({"force": true}),
+                )
+                .await
+                {
+                    Ok(state) => {
+                        let message = if state.update_available {
+                            format!(
+                                "yt-dlpの新しい版{}があります。",
+                                state.latest_version.as_deref().unwrap_or("")
+                            )
+                        } else {
+                            "yt-dlpは最新です。".to_owned()
+                        };
+                        apply_ytdlp_state(state);
+                        ytdlp_message.set(Some(message));
+                    }
+                    Err(message) => ytdlp_message.set(Some(format!(
+                        "yt-dlpの更新を確認できませんでした。（{message}）"
+                    ))),
+                }
+                ytdlp_busy.set(false);
+                ytdlp_progress.set(None);
+            });
+            return;
+        }
+        spawn_local(async move {
+            TimeoutFuture::new(500).await;
+            if let Some(mut state) = ytdlp_state.get_untracked() {
+                state.latest_version = Some(
+                    if state.channel == "nightly" {
+                        "2026.12.22.232701"
+                    } else {
+                        "2026.12.12"
+                    }
+                    .to_owned(),
+                );
+                state.update_available =
+                    state.current_version.as_deref() != state.latest_version.as_deref();
+                state.last_checked_at_unix_seconds = Some(now_ms() / 1000);
+                let message = if state.update_available {
+                    format!(
+                        "yt-dlpの新しい版{}があります（モック）。",
+                        state.latest_version.as_deref().unwrap_or("")
+                    )
+                } else {
+                    "yt-dlpは最新です（モック）。".to_owned()
+                };
+                apply_ytdlp_state(state);
+                ytdlp_message.set(Some(message));
+            }
+            ytdlp_busy.set(false);
+            ytdlp_progress.set(None);
+        });
+    };
+    let set_ytdlp_channel_action = move |channel: &'static str| {
+        if ytdlp_busy.get() || ytdlp_channel.get_untracked() == channel {
+            return;
+        }
+        ytdlp_channel.set(channel.to_owned());
+        ytdlp_message.set(None);
+        if tauri_mode {
+            spawn_local(async move {
+                match invoke::<YtDlpUpdateState>(
+                    "set_ytdlp_channel",
+                    serde_json::json!({"channel": channel}),
+                )
+                .await
+                {
+                    Ok(state) => {
+                        // 設定保存で古いチャンネルへ戻らないよう控えも合わせる。
+                        saved_settings.update(|settings| {
+                            if let Some(object) =
+                                settings.as_mut().and_then(serde_json::Value::as_object_mut)
+                            {
+                                object
+                                    .insert("ytdlp_channel".to_owned(), serde_json::json!(channel));
+                            }
+                        });
+                        apply_ytdlp_state(state);
+                        ytdlp_message.set(Some(
+                            "チャンネルを変更しました。「更新を確認」で最新版を確かめてください。"
+                                .to_owned(),
+                        ));
+                    }
+                    Err(message) => {
+                        ytdlp_message.set(Some(format!(
+                            "チャンネルを変更できませんでした。（{message}）"
+                        )));
+                    }
+                }
+            });
+            return;
+        }
+        if let Some(mut state) = ytdlp_state.get_untracked() {
+            channel.clone_into(&mut state.channel);
+            state.latest_version = None;
+            state.update_available = false;
+            apply_ytdlp_state(state);
+        }
+        ytdlp_message.set(Some(
+            "チャンネルを変更しました（モック）。「更新を確認」で最新版を確かめてください。"
+                .to_owned(),
+        ));
+    };
+    let update_ytdlp_action = move |_| {
+        if ytdlp_busy.get() || job_rows.get_untracked().summary().is_active() {
+            return;
+        }
+        ytdlp_busy.set(true);
+        ytdlp_percent.set(None);
+        ytdlp_progress.set(Some("yt-dlpの更新を始めています…".to_owned()));
+        ytdlp_message.set(None);
+        if tauri_mode {
+            spawn_local(async move {
+                match invoke::<YtDlpUpdateState>("update_ytdlp", serde_json::json!({})).await {
+                    Ok(state) => {
+                        apply_ytdlp_state(state);
+                        ytdlp_message.set(Some("yt-dlpを更新しました。".to_owned()));
+                    }
+                    Err(message) => ytdlp_message.set(Some(format!(
+                        "yt-dlpを更新できませんでした。元の版のまま使えます。（{message}）"
+                    ))),
+                }
+                ytdlp_busy.set(false);
+                ytdlp_progress.set(None);
+                ytdlp_percent.set(None);
+            });
+            return;
+        }
+        spawn_local(async move {
+            for (percent, text) in [
+                (10.0, "yt-dlpの最新版を確認しています（モック）"),
+                (35.0, "署名とチェックサムを確かめています（モック）"),
+                (70.0, "yt-dlpを取得しています（モック）"),
+                (90.0, "yt-dlpを入れ替えて動作を確かめています（モック）"),
+            ] {
+                ytdlp_percent.set(Some(percent));
+                ytdlp_progress.set(Some(text.to_owned()));
+                TimeoutFuture::new(350).await;
+            }
+            if let Some(mut state) = ytdlp_state.get_untracked() {
+                if let Some(latest) = state.latest_version.clone() {
+                    state.previous_version.clone_from(&state.current_version);
+                    state.has_previous = state.previous_version.is_some();
+                    state.current_version = Some(latest);
+                    "updated".clone_into(&mut state.source);
+                    state.update_available = false;
+                }
+                apply_ytdlp_state(state);
+            }
+            ytdlp_message.set(Some("yt-dlpを更新しました（モック）。".to_owned()));
+            ytdlp_busy.set(false);
+            ytdlp_progress.set(None);
+            ytdlp_percent.set(None);
+        });
+    };
+    let rollback_ytdlp_action = move |_| {
+        if ytdlp_busy.get() || job_rows.get_untracked().summary().is_active() {
+            return;
+        }
+        ytdlp_busy.set(true);
+        ytdlp_progress.set(Some("yt-dlpを前の版へ戻しています…".to_owned()));
+        ytdlp_message.set(None);
+        if tauri_mode {
+            spawn_local(async move {
+                match invoke::<YtDlpUpdateState>("rollback_ytdlp", serde_json::json!({})).await {
+                    Ok(state) => apply_ytdlp_state(state),
+                    Err(message) => {
+                        ytdlp_message.set(Some(format!("前の版へ戻せませんでした。（{message}）")));
+                    }
+                }
+                ytdlp_busy.set(false);
+                ytdlp_progress.set(None);
+            });
+            return;
+        }
+        spawn_local(async move {
+            TimeoutFuture::new(400).await;
+            if let Some(mut state) = ytdlp_state.get_untracked() {
+                std::mem::swap(&mut state.current_version, &mut state.previous_version);
+                state.has_previous = state.previous_version.is_some();
+                "previous".clone_into(&mut state.source);
+                state.update_available = true;
+                apply_ytdlp_state(state);
+            }
+            ytdlp_message.set(Some("yt-dlpを前の版へ戻しました（モック）。".to_owned()));
+            ytdlp_busy.set(false);
+            ytdlp_progress.set(None);
+        });
+    };
+    let restore_bundled_ytdlp_action = move |_| {
+        if ytdlp_busy.get() || job_rows.get_untracked().summary().is_active() {
+            return;
+        }
+        ytdlp_busy.set(true);
+        ytdlp_progress.set(Some("yt-dlpを同梱版へ戻しています…".to_owned()));
+        ytdlp_message.set(None);
+        if tauri_mode {
+            spawn_local(async move {
+                match invoke::<YtDlpUpdateState>("restore_bundled_ytdlp", serde_json::json!({}))
+                    .await
+                {
+                    Ok(state) => apply_ytdlp_state(state),
+                    Err(message) => {
+                        ytdlp_message.set(Some(format!("同梱版へ戻せませんでした。（{message}）")));
+                    }
+                }
+                ytdlp_busy.set(false);
+                ytdlp_progress.set(None);
+            });
+            return;
+        }
+        spawn_local(async move {
+            TimeoutFuture::new(400).await;
+            if let Some(mut state) = ytdlp_state.get_untracked() {
+                state.previous_version.clone_from(&state.current_version);
+                state.has_previous = state.previous_version.is_some();
+                state.current_version = Some(state.bundled_version.clone());
+                "bundled".clone_into(&mut state.source);
+                state.update_available =
+                    state.latest_version.as_deref() != Some(state.bundled_version.as_str());
+                apply_ytdlp_state(state);
+            }
+            ytdlp_message.set(Some("yt-dlpを同梱版へ戻しました（モック）。".to_owned()));
+            ytdlp_busy.set(false);
+            ytdlp_progress.set(None);
+        });
     };
 
     // ダウンロードボタンの動作。情報がまだなら取得してシートを開き、
@@ -1126,7 +1557,15 @@ fn App() -> impl IntoView {
                                 } else {
                                     match serde_json::from_value::<MediaInfo>(value) {
                                         Ok(media) => {
-                                            playlist_selected.set(vec![true; media.entries.len()]);
+                                            let previous_entries = info
+                                                .get_untracked()
+                                                .map(|previous| previous.entries)
+                                                .unwrap_or_default();
+                                            playlist_selected.set(preserve_playlist_selection(
+                                                &previous_entries,
+                                                &playlist_selected.get_untracked(),
+                                                &media.entries,
+                                            ));
                                             candidates.set(Vec::new());
                                             candidate_url.set(None);
                                             selected_candidate.set(None);
@@ -1173,7 +1612,15 @@ fn App() -> impl IntoView {
                 } else {
                     let media = mock_info(&url.get());
                     if let Some(media) = &media {
-                        playlist_selected.set(vec![true; media.entries.len()]);
+                        let previous_entries = info
+                            .get_untracked()
+                            .map(|previous| previous.entries)
+                            .unwrap_or_default();
+                        playlist_selected.set(preserve_playlist_selection(
+                            &previous_entries,
+                            &playlist_selected.get_untracked(),
+                            &media.entries,
+                        ));
                     }
                     candidates.set(Vec::new());
                     candidate_url.set(None);
@@ -1254,7 +1701,10 @@ fn App() -> impl IntoView {
                         JobEventInput {
                             job_id,
                             status: "fetching_info".to_owned(),
-                            activity: Some("情報を取得中".to_owned()),
+                            activity: Some("情報を取得中（抽出中）".to_owned()),
+                            stage: Some("info".to_owned()),
+                            stage_deadline_seconds: Some(60),
+                            elapsed_seconds: Some(0),
                             ..JobEventInput::default()
                         },
                         now_ms(),
@@ -1293,7 +1743,9 @@ fn App() -> impl IntoView {
                                     status: "downloading".to_owned(),
                                     downloader: Some("standard".to_owned()),
                                     notice: Some(message.clone()),
-                                    activity: Some("標準の方法で取得中".to_owned()),
+                                    activity: Some("標準の方法へ切り替えています".to_owned()),
+                                    stage: Some("fallback".to_owned()),
+                                    stage_deadline_seconds: Some(60),
                                     ..JobEventInput::default()
                                 },
                                 now_ms(),
@@ -1312,7 +1764,12 @@ fn App() -> impl IntoView {
                                 total: Some("約60MB".to_owned()),
                                 speed: Some("8.4MB/s".to_owned()),
                                 eta: Some(format!("00:{:02}", 10 - step)),
+                                connections: (downloader.get_untracked() == "suzumebin"
+                                    || downloader.get_untracked() == "aria2c")
+                                    .then_some(4),
                                 activity: Some("ダウンロード中".to_owned()),
+                                stage: Some("download".to_owned()),
+                                elapsed_seconds: Some(u64::from(step)),
                                 ..JobEventInput::default()
                             },
                             now_ms(),
@@ -1348,6 +1805,7 @@ fn App() -> impl IntoView {
                             job_id,
                             status: "processing".to_owned(),
                             activity: Some("仕上げ中".to_owned()),
+                            stage: Some("process".to_owned()),
                             ..JobEventInput::default()
                         },
                         now_ms(),
@@ -1572,6 +2030,10 @@ fn App() -> impl IntoView {
     };
 
     let start_download = move |_| {
+        if starting_download.get() {
+            return;
+        }
+        starting_download.set(true);
         sheet_open.set(false);
         let (kind, quality) = choice.get().kind_and_quality();
         let entry_count = info.get().map_or(0, |media| media.entries.len());
@@ -1656,12 +2118,14 @@ fn App() -> impl IntoView {
             }]
         };
         if seeds.is_empty() {
+            starting_download.set(false);
             notice.set(Some("保存するものを1件以上選んでください。".to_owned()));
             return;
         }
 
         if tauri_mode {
             if let Err(error) = validate_url(&url.get()) {
+                starting_download.set(false);
                 url_error.set(Some(error.to_string()));
                 page.set(Page::Home);
                 return;
@@ -1750,6 +2214,7 @@ fn App() -> impl IntoView {
                         job_rows.update(|rows| rows.fail_pending_start(&message, now_ms()));
                     }
                 }
+                starting_download.set(false);
             });
             return;
         }
@@ -1762,6 +2227,7 @@ fn App() -> impl IntoView {
         request.embed_metadata = embed_metadata.get();
         request.embed_thumbnail = embed_thumbnail.get();
         if let Err(error) = build_download_args(&request) {
+            starting_download.set(false);
             url_error.set(Some(error.to_string()));
             page.set(Page::Home);
             return;
@@ -1775,27 +2241,37 @@ fn App() -> impl IntoView {
             "モック実行中です。実際のダウンロードは行われていません。".to_owned(),
         ));
         start_targets((0..row_count).collect());
+        starting_download.set(false);
     };
 
-    // 一時停止／再開はすずめ便の実行中ジョブだけ。
+    // 一時停止／再開は、すずめ便で実際にダウンロードしている間だけ。
+    // 情報取得中は押せない（抽出が無期限に止まるため）。
     let toggle_pause = move |_| {
         let (job_ids, want_pause) = {
             let rows = job_rows.get_untracked();
-            let active: Vec<&JobRow> = rows
-                .rows()
-                .iter()
-                .filter(|row| row.status.is_running() && row.downloader == "suzumebin")
-                .collect();
-            if active.is_empty() {
-                return;
+            let pausable: Vec<&JobRow> = rows.rows().iter().filter(|row| row.can_pause()).collect();
+            if pausable.is_empty() {
+                let resumable: Vec<&JobRow> =
+                    rows.rows().iter().filter(|row| row.can_resume()).collect();
+                if resumable.is_empty() {
+                    return;
+                }
+                (
+                    resumable
+                        .iter()
+                        .filter_map(|row| row.job_id)
+                        .collect::<Vec<_>>(),
+                    false,
+                )
+            } else {
+                (
+                    pausable
+                        .iter()
+                        .filter_map(|row| row.job_id)
+                        .collect::<Vec<_>>(),
+                    true,
+                )
             }
-            (
-                active
-                    .iter()
-                    .filter_map(|row| row.job_id)
-                    .collect::<Vec<_>>(),
-                !active.iter().any(|row| row.paused),
-            )
         };
         if tauri_mode {
             if job_ids.is_empty() {
@@ -1834,6 +2310,7 @@ fn App() -> impl IntoView {
                         job_id: *job_id,
                         status: "downloading".to_owned(),
                         paused: Some(want_pause),
+                        stage: Some("download".to_owned()),
                         activity: Some(
                             if want_pause {
                                 "一時停止中"
@@ -1888,6 +2365,10 @@ fn App() -> impl IntoView {
             );
             // "standard" / "aria2c" / "suzumebin" をそのまま保存する。
             object.insert("downloader".to_owned(), serde_json::json!(downloader.get()));
+            object.insert(
+                "ytdlp_channel".to_owned(),
+                serde_json::json!(ytdlp_channel.get()),
+            );
             if let Ok(value) = max_concurrent.get().trim().parse::<u64>() {
                 object.insert(
                     "max_concurrent_downloads".to_owned(),
@@ -2323,19 +2804,40 @@ fn App() -> impl IntoView {
                                             StallPanel::RowUnchanged {
                                                 row_index,
                                                 seconds,
-                                            } => (
-                                                "進みが止まっている可能性があります".to_owned(),
-                                                format!(
-                                                    "{seconds}秒ほど変化がありません。取得先の応答を待っているか、止まっている可能性があります。"
-                                                ),
-                                                Some(row_index),
-                                            ),
+                                            } => {
+                                                let row = rows.rows().get(row_index);
+                                                let activity = row
+                                                    .and_then(|row| row.activity.clone())
+                                                    .unwrap_or_else(|| {
+                                                        "取得先の応答を待っています".to_owned()
+                                                    });
+                                                let next = row
+                                                    .and_then(|row| row.stage_deadline_seconds)
+                                                    .map_or_else(
+                                                        || {
+                                                            "進みがない状態が続くと自動で止めて次へ進みます。"
+                                                                .to_owned()
+                                                        },
+                                                        |deadline| {
+                                                            format!(
+                                                                "この段階は最大{deadline}秒で、過ぎると自動で次へ進みます。失敗した曲は理由を残して飛ばします。"
+                                                            )
+                                                        },
+                                                    );
+                                                (
+                                                    "進みが止まっている可能性があります".to_owned(),
+                                                    format!(
+                                                        "{seconds}秒ほど変化がありません。{activity}。{next}"
+                                                    ),
+                                                    Some(row_index),
+                                                )
+                                            }
                                             StallPanel::QueuedWithoutRunning {
                                                 seconds,
                                             } => (
                                                 "待機中のまま進んでいません".to_owned(),
                                                 format!(
-                                                    "実行中のものが無いのに、待機中が{seconds}秒残っています。"
+                                                    "実行中のものが無いのに、待機中が{seconds}秒残っています。少し待っても始まらない場合は、キャンセルして再試行してください。"
                                                 ),
                                                 None,
                                             ),
@@ -2411,14 +2913,13 @@ fn App() -> impl IntoView {
                                                 }
                                             }),
                                     ]);
-                                    let active_suzumebin = rows.rows().iter().any(|row| {
-                                        row.status.is_running()
-                                            && row.downloader == "suzumebin"
-                                    });
-                                    let any_paused = rows
+                                    let active_suzumebin = rows
                                         .rows()
                                         .iter()
-                                        .any(|row| row.status.is_running() && row.paused);
+                                        .any(|row| row.can_pause() || row.can_resume());
+                                    let any_paused =
+                                        rows.rows().iter().any(JobRow::can_resume)
+                                            && !rows.rows().iter().any(JobRow::can_pause);
                                     let has_pending_start = rows.has_pending_start();
                                     let action_buttons = view! {
                                         <div class="button-row">
@@ -2591,6 +3092,9 @@ fn App() -> impl IntoView {
                                             if let Some(value) = &row.activity {
                                                 stats.push(("作業内容", value.clone()));
                                             }
+                                            if let Some(value) = row_stage_text(&row) {
+                                                stats.push(("段階", value));
+                                            }
                                             stats
                                         };
                                         let failure = (row.status == JobRowStatus::Failed)
@@ -2707,7 +3211,7 @@ fn App() -> impl IntoView {
                                                 {action_buttons}
                                                 <p class="hint">
                                                     {if tauri_mode {
-                                                        "すずめ便のときは一時停止と再開ができます。キャンセルすると、ダウンロードのプロセスごと止めます。"
+                                                        "一時停止は、すずめ便で実際にダウンロードしている間だけできます。情報取得中は、期限を過ぎると自動で次へ進みます。"
                                                     } else {
                                                         "モック表示です。進捗はタイマーで進む疑似表示です。"
                                                     }}
@@ -2866,6 +3370,13 @@ fn App() -> impl IntoView {
                                                                                                 }
                                                                                             },
                                                                                         )}
+                                                                                        {row_stage_text(&row).map(|text| {
+                                                                                            view! {
+                                                                                                <span class="job-stage">
+                                                                                                    {text}
+                                                                                                </span>
+                                                                                            }
+                                                                                        })}
                                                                                         {row.stall_note(now).map(
                                                                                             |note| {
                                                                                                 view! {
@@ -2961,6 +3472,20 @@ fn App() -> impl IntoView {
                                                                                         </span>
                                                                                     }
                                                                                 })}
+                                                                                {(row.status.is_running()
+                                                                                    || row.status
+                                                                                        == JobRowStatus::Queued)
+                                                                                    .then(|| {
+                                                                                        row_stage_text(&row).map(
+                                                                                            |text| {
+                                                                                                view! {
+                                                                                                    <span class="job-stage">
+                                                                                                        {text}
+                                                                                                    </span>
+                                                                                                }
+                                                                                            },
+                                                                                        )
+                                                                                    })}
                                                                                 {failed.then(|| {
                                                                                     view! {
                                                                                         <span class="job-failure">
@@ -3348,7 +3873,7 @@ fn App() -> impl IntoView {
                                     <div class="setting-row">
                                         <label class="setting-label" for="max-concurrent">
                                             "同時に進める数"
-                                            <small>"1〜4。既定は1"</small>
+                                            <small>"1〜4。既定は2"</small>
                                         </label>
                                         <input
                                             id="max-concurrent"
@@ -3476,6 +4001,263 @@ fn App() -> impl IntoView {
                                     "更新はGitHubの公開リポジトリから受け取ります。インストールには許可が必要で、今のアプリと同じ署名でなければAndroidが止めます。"
                                 </p>
 
+                                <h2 class="section-label">"yt-dlpの更新"</h2>
+                                {move || {
+                                    let state = ytdlp_state.get();
+                                    let downloads_active =
+                                        job_rows.get().summary().is_active();
+                                    let busy = ytdlp_busy.get();
+                                    let current = state.as_ref().map_or_else(
+                                        || "確認中".to_owned(),
+                                        |state| {
+                                            format!(
+                                                "{}（{}）",
+                                                state
+                                                    .current_version
+                                                    .clone()
+                                                    .unwrap_or_else(|| "不明".to_owned()),
+                                                ytdlp_source_label(&state.source)
+                                            )
+                                        },
+                                    );
+                                    let bundled = state
+                                        .as_ref()
+                                        .map_or_else(
+                                            || "2025.11.12".to_owned(),
+                                            |state| state.bundled_version.clone(),
+                                        );
+                                    let latest = state
+                                        .as_ref()
+                                        .and_then(|state| state.latest_version.clone())
+                                        .unwrap_or_else(|| "未確認".to_owned());
+                                    let last_checked = state
+                                        .as_ref()
+                                        .and_then(|state| {
+                                            state.last_checked_at_unix_seconds
+                                        })
+                                        .map_or_else(
+                                            || "未確認".to_owned(),
+                                            format_history_date,
+                                        );
+                                    let previous = state.as_ref().and_then(|state| {
+                                        state
+                                            .has_previous
+                                            .then(|| state.previous_version.clone())
+                                            .flatten()
+                                    });
+                                    let supported = state
+                                        .as_ref()
+                                        .is_some_and(|state| state.supported);
+                                    let signature = state
+                                        .as_ref()
+                                        .is_none_or(|state| state.signature_verification);
+                                    let update_available = state
+                                        .as_ref()
+                                        .is_some_and(|state| state.update_available);
+                                    view! {
+                                        <div>
+                                            <div class="setting-rows">
+                                                <div class="setting-row">
+                                                    <span class="setting-label">
+                                                        "現在の版"
+                                                    </span>
+                                                    <span>{current}</span>
+                                                </div>
+                                                <div class="setting-row">
+                                                    <span class="setting-label">
+                                                        "同梱版"
+                                                    </span>
+                                                    <span>{bundled}</span>
+                                                </div>
+                                                <div class="setting-row">
+                                                    <span class="setting-label">
+                                                        "最新版"
+                                                    </span>
+                                                    <span>{latest}</span>
+                                                </div>
+                                                <div class="setting-row">
+                                                    <span class="setting-label">
+                                                        "最終確認"
+                                                    </span>
+                                                    <span>{last_checked}</span>
+                                                </div>
+                                                {previous.clone().map(|version| {
+                                                    view! {
+                                                        <div class="setting-row">
+                                                            <span class="setting-label">
+                                                                "前の版"
+                                                            </span>
+                                                            <span>{version}</span>
+                                                        </div>
+                                                    }
+                                                })}
+                                            </div>
+                                            <div
+                                                class="setting-rows choice-group"
+                                                role="radiogroup"
+                                                aria-label="yt-dlpのチャンネル"
+                                            >
+                                                <button
+                                                    type="button"
+                                                    class="choice-row"
+                                                    role="radio"
+                                                    aria-checked=move || {
+                                                        (ytdlp_channel.get() == "stable")
+                                                            .to_string()
+                                                    }
+                                                    class:selected=move || {
+                                                        ytdlp_channel.get() == "stable"
+                                                    }
+                                                    disabled=busy
+                                                    on:click=move |_| {
+                                                        set_ytdlp_channel_action("stable");
+                                                    }
+                                                >
+                                                    <span class="choice-text">
+                                                        <span class="choice-label">
+                                                            "安定版"
+                                                        </span>
+                                                        <span class="choice-description">
+                                                            "ふだんはこちら"
+                                                        </span>
+                                                    </span>
+                                                    <span class="choice-check">
+                                                        <Icon paths=ICON_CHECK />
+                                                    </span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="choice-row"
+                                                    role="radio"
+                                                    aria-checked=move || {
+                                                        (ytdlp_channel.get() == "nightly")
+                                                            .to_string()
+                                                    }
+                                                    class:selected=move || {
+                                                        ytdlp_channel.get() == "nightly"
+                                                    }
+                                                    disabled=busy
+                                                    on:click=move |_| {
+                                                        set_ytdlp_channel_action("nightly");
+                                                    }
+                                                >
+                                                    <span class="choice-text">
+                                                        <span class="choice-label">
+                                                            "夜間版"
+                                                        </span>
+                                                        <span class="choice-description">
+                                                            "新しい修正を早く受け取る代わりに、不安定なことがある"
+                                                        </span>
+                                                    </span>
+                                                    <span class="choice-check">
+                                                        <Icon paths=ICON_CHECK />
+                                                    </span>
+                                                </button>
+                                            </div>
+                                            {ytdlp_progress.get().map(|text| {
+                                                view! {
+                                                    <div class="ytdlp-progress" role="status">
+                                                        <p class="hint update-message">
+                                                            {text}
+                                                        </p>
+                                                        {ytdlp_percent.get().map(|percent| {
+                                                            view! {
+                                                                <div
+                                                                    class="progress-track update-progress"
+                                                                    role="progressbar"
+                                                                    aria-label="yt-dlp更新の進み具合"
+                                                                    aria-valuemin="0"
+                                                                    aria-valuemax="100"
+                                                                    aria-valuenow=format!(
+                                                                        "{percent:.0}"
+                                                                    )
+                                                                >
+                                                                    <div
+                                                                        class="progress-bar"
+                                                                        style=format!(
+                                                                            "width: {percent:.0}%"
+                                                                        )
+                                                                    ></div>
+                                                                </div>
+                                                            }
+                                                        })}
+                                                    </div>
+                                                }
+                                            })}
+                                            <div class="update-settings-actions">
+                                                <button
+                                                    type="button"
+                                                    class="button secondary"
+                                                    disabled=busy
+                                                    on:click=check_ytdlp_action
+                                                >
+                                                    "更新を確認"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="button primary"
+                                                    disabled=busy
+                                                        || downloads_active
+                                                        || !supported
+                                                        || !update_available
+                                                    on:click=update_ytdlp_action
+                                                >
+                                                    "今すぐ更新"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="button secondary"
+                                                    disabled=busy
+                                                        || downloads_active
+                                                        || !supported
+                                                        || previous.is_none()
+                                                    on:click=rollback_ytdlp_action
+                                                >
+                                                    "前の版に戻す"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="button secondary"
+                                                    disabled=busy
+                                                        || downloads_active
+                                                        || !supported
+                                                    on:click=restore_bundled_ytdlp_action
+                                                >
+                                                    "同梱版に戻す"
+                                                </button>
+                                            </div>
+                                            {downloads_active.then(|| {
+                                                view! {
+                                                    <p class="hint" role="status">
+                                                        "ダウンロード中・待機中はyt-dlpを更新できません。終わってから試してください。"
+                                                    </p>
+                                                }
+                                            })}
+                                            {(!supported && tauri_mode).then(|| {
+                                                view! {
+                                                    <p class="hint" role="status">
+                                                        "この端末ではyt-dlpの入れ替えはできません（Android版で更新できます）。"
+                                                    </p>
+                                                }
+                                            })}
+                                            {ytdlp_message.get().map(|message| {
+                                                view! {
+                                                    <p class="hint update-message" role="status">
+                                                        {message}
+                                                    </p>
+                                                }
+                                            })}
+                                            <p class="hint">
+                                                {if signature {
+                                                    "更新は公式GitHub Releasesからだけ受け取ります。SHA2-256SUMSのOpenPGP署名をアプリに固定した公式公開鍵で確かめ、SUMSのハッシュ、GitHubの資産digest、取得したファイルのSHA-256が一致したときだけ入れ替えます。入れ替え後は動作確認し、失敗したら前の版へ戻します。自動確認は12時間間隔で知らせるだけで、自動では入れ替えません。ダウングレードもしません。"
+                                                } else {
+                                                    "このビルドでは署名検証を使えないため、チェックサムとGitHubの資産digestの二重確認で入れ替えます。自動確認は12時間間隔で知らせるだけで、自動では入れ替えません。"
+                                                }}
+                                            </p>
+                                        </div>
+                                    }
+                                }}
+
                                 <h2 class="section-label">"見た目と情報"</h2>
                                 <div class="setting-rows">
                                     <div class="setting-row">
@@ -3496,21 +4278,6 @@ fn App() -> impl IntoView {
                                         </select>
                                     </div>
                                 </div>
-                                {move || {
-                                    let version = yt_dlp_version.get();
-                                    (!version.is_empty()).then(|| {
-                                        view! {
-                                            <div class="setting-rows">
-                                                <div class="setting-row">
-                                                    <span class="setting-label">
-                                                        "yt-dlpの版"
-                                                    </span>
-                                                    <span>{version}</span>
-                                                </div>
-                                            </div>
-                                        }
-                                    })
-                                }}
                                 <p class="hint">
                                     "Toribako（とりばこ） ・ ライセンスはGPL-3.0-onlyを予定しています。"
                                 </p>
@@ -3700,7 +4467,9 @@ fn App() -> impl IntoView {
                                     type="button"
                                     class="button primary wide sheet-download"
                                     disabled=move || {
-                                        job_rows.get().summary().is_active() || selected_candidate.get().is_none()
+                                        starting_download.get()
+                                            || job_rows.get().summary().is_active()
+                                            || selected_candidate.get().is_none()
                                     }
                                     on:click=start_download
                                 >
@@ -3809,6 +4578,9 @@ fn App() -> impl IntoView {
 
                                 {is_playlist.then(|| {
                                     // 一覧は先頭200件まで描く。選択状態は全件分持つ。
+                                    let duplicates = duplicate_playlist_positions(&entries);
+                                    let duplicate_count =
+                                        duplicates.iter().filter(|flag| **flag).count();
                                     let shown = entries.iter().take(200).cloned().collect::<Vec<_>>();
                                     let truncated = entry_count > shown.len();
                                     view! {
@@ -3825,7 +4597,9 @@ fn App() -> impl IntoView {
                                                             .iter()
                                                             .filter(|selected| **selected)
                                                             .count();
-                                                        format!("{selected} / {entry_count}件を選択中")
+                                                        format!(
+                                                            "一覧{entry_count}件・選択{selected}件"
+                                                        )
                                                     }}
                                                 </span>
                                             </div>
@@ -3851,6 +4625,15 @@ fn App() -> impl IntoView {
                                                     "全て外す"
                                                 </button>
                                             </div>
+                                            {(duplicate_count > 0).then(|| {
+                                                view! {
+                                                    <p class="hint">
+                                                        {format!(
+                                                            "同じ曲が重複している項目が{duplicate_count}件あります。「重複」の印が付いたものを確認してください。勝手には除去しません。"
+                                                        )}
+                                                    </p>
+                                                }
+                                            })}
                                             <div class="playlist-list">
                                                 {shown
                                                     .into_iter()
@@ -3867,6 +4650,10 @@ fn App() -> impl IntoView {
                                                                 .duration_seconds
                                                                 .and_then(format_duration),
                                                         ]);
+                                                        let is_duplicate = duplicates
+                                                            .get(index)
+                                                            .copied()
+                                                            .unwrap_or(false);
                                                         view! {
                                                             <label class="playlist-row">
                                                                 <input
@@ -3904,6 +4691,13 @@ fn App() -> impl IntoView {
                                                                     <span class="playlist-title">
                                                                         {entry_title}
                                                                     </span>
+                                                                    {is_duplicate.then(|| {
+                                                                        view! {
+                                                                            <span class="duplicate-chip">
+                                                                                "重複"
+                                                                            </span>
+                                                                        }
+                                                                    })}
                                                                     {entry_meta.map(|meta| view! {
                                                                         <span class="playlist-meta">
                                                                             {meta}
@@ -4028,7 +4822,8 @@ fn App() -> impl IntoView {
                                         type="button"
                                         class="button primary wide sheet-download"
                                         disabled=move || {
-                                            job_rows.get().summary().is_active()
+                                            starting_download.get()
+                                                || job_rows.get().summary().is_active()
                                                 || (is_playlist
                                                     && !playlist_selected
                                                         .get()

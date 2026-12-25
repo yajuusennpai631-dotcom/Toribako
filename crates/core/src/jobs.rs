@@ -111,6 +111,14 @@ pub struct JobRow {
     pub notice: Option<String>,
     /// 直近の作業内容の要約（URLや署名は伏せたもの）。
     pub activity: Option<String>,
+    /// 現在の段階（explore / info / fallback / download / process等）。
+    pub stage: Option<String>,
+    /// 現在の段階の期限（秒）。期限を過ぎると自動で次へ進む。
+    pub stage_deadline_seconds: Option<u64>,
+    /// 待機の理由（同時実行数の枠待ち等）。
+    pub wait_reason: Option<String>,
+    /// ジョブ開始からの経過秒数（エンジン申告）。
+    pub elapsed_seconds: Option<u64>,
     /// この行の実行が始まった時刻（ミリ秒）。
     pub started_at_ms: Option<u64>,
     /// 最後にイベントが届いた時刻（ミリ秒）。
@@ -139,6 +147,10 @@ impl JobRow {
             paused: false,
             notice: None,
             activity: None,
+            stage: None,
+            stage_deadline_seconds: None,
+            wait_reason: None,
+            elapsed_seconds: None,
             started_at_ms: None,
             last_update_ms: None,
             last_change_ms: None,
@@ -159,6 +171,10 @@ impl JobRow {
         self.paused = false;
         self.notice = None;
         self.activity = None;
+        self.stage = None;
+        self.stage_deadline_seconds = None;
+        self.wait_reason = None;
+        self.elapsed_seconds = None;
         self.started_at_ms = None;
         self.last_update_ms = None;
         self.last_change_ms = None;
@@ -180,13 +196,38 @@ impl JobRow {
             .map(|changed| now_ms.saturating_sub(changed) / 1000)
     }
 
-    /// 30秒変化なしの注記を出すか。
+    /// 30秒変化なしの注記。次に何が起きるかまで書く。
     #[must_use]
     pub fn stall_note(&self, now_ms: u64) -> Option<String> {
         let seconds = self.unchanged_seconds(now_ms)?;
-        (seconds >= STALL_NOTE_SECONDS).then(|| {
-            format!("{seconds}秒ほど変化がありません。取得先の応答を待っている可能性があります")
+        if seconds < STALL_NOTE_SECONDS {
+            return None;
+        }
+        let activity = self
+            .activity
+            .as_deref()
+            .unwrap_or("取得先の応答を待っています");
+        Some(match self.stage_deadline_seconds {
+            Some(deadline) => format!(
+                "{seconds}秒ほど変化がありません。{activity}。この段階は最大{deadline}秒で、過ぎると自動で次へ進みます（失敗した曲は理由を残して飛ばします）"
+            ),
+            None => format!(
+                "{seconds}秒ほど変化がありません。{activity}。進みがない状態が続くと自動で止めて次へ進みます"
+            ),
         })
+    }
+
+    /// 一時停止ボタンを出してよいか。すずめ便で実際に
+    /// ダウンロードしている間だけ（情報取得中は出さない）。
+    #[must_use]
+    pub fn can_pause(&self) -> bool {
+        self.status == JobRowStatus::Downloading && self.downloader == "suzumebin" && !self.paused
+    }
+
+    /// 再開ボタンを出してよいか。
+    #[must_use]
+    pub fn can_resume(&self) -> bool {
+        self.status == JobRowStatus::Downloading && self.downloader == "suzumebin" && self.paused
     }
 }
 
@@ -211,6 +252,12 @@ pub struct JobEventInput {
     pub total_jobs: Option<usize>,
     /// 直近の作業内容の要約。
     pub activity: Option<String>,
+    /// 現在の段階。
+    pub stage: Option<String>,
+    /// 現在の段階の期限（秒）。
+    pub stage_deadline_seconds: Option<u64>,
+    /// 待機の理由。
+    pub wait_reason: Option<String>,
     /// ジョブ開始からの経過秒数。
     pub elapsed_seconds: Option<u64>,
 }
@@ -506,6 +553,7 @@ impl JobRows {
         let _ = now_ms;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_to_row(&mut self, row_index: usize, event: &JobEventInput, now_ms: u64) {
         let Some(row) = self.rows.get_mut(row_index) else {
             return;
@@ -567,9 +615,44 @@ impl JobRows {
             }
             row.downloader.clone_from(downloader);
         }
-        if event.connections.is_some() && row.connections != event.connections {
-            row.connections = event.connections;
+        // 接続数は実際にダウンロードしている間だけ見せる。
+        // 抽出中は未使用であり、表示すると進んでいるように見えてしまう。
+        let connections = if row.status == JobRowStatus::Downloading {
+            event.connections.or(row.connections)
+        } else {
+            None
+        };
+        if row.connections != connections {
+            row.connections = connections;
             changed = true;
+        }
+        if let Some(stage) = &event.stage {
+            if row.stage.as_deref() != Some(stage.as_str()) {
+                changed = true;
+            }
+            row.stage = Some(stage.clone());
+        }
+        if event.stage.is_some() {
+            // 段階が変わったら期限もその段階のものへ置き換える
+            // （期限なしの段階では前の期限を残さない）。
+            row.stage_deadline_seconds = event.stage_deadline_seconds;
+        } else if event.stage_deadline_seconds.is_some() {
+            row.stage_deadline_seconds = event.stage_deadline_seconds;
+        }
+        if let Some(wait_reason) = &event.wait_reason {
+            let wait_reason = mask_sensitive_text(wait_reason);
+            if row.wait_reason.as_deref() != Some(wait_reason.as_str()) {
+                changed = true;
+            }
+            row.wait_reason = Some(wait_reason);
+        }
+        if row.status != JobRowStatus::Queued {
+            row.wait_reason = None;
+        }
+        // 経過秒数はハートビートでも更新するが、変化としては数えない
+        // （停滞判定を誤魔化さないため）。
+        if event.elapsed_seconds.is_some() {
+            row.elapsed_seconds = event.elapsed_seconds;
         }
         if let Some(paused) = event.paused {
             if row.paused != paused {
@@ -1480,5 +1563,53 @@ mod tests {
             summarize_failure("ERROR: Private video. Sign in if you have been granted access"),
             "公開範囲・ログインの制限"
         );
+    }
+    #[test]
+    fn stage_connections_and_pause_rules() {
+        let mut rows = JobRows::new();
+        rows.begin_batch(seeds(2), "suzumebin", 0);
+        rows.assign_job_ids(&[1, 2], 10);
+        rows.apply_event(
+            JobEventInput {
+                job_id: 1,
+                status: "fetching_info".to_owned(),
+                connections: Some(4),
+                activity: Some("情報を取得中".to_owned()),
+                stage: Some("info".to_owned()),
+                stage_deadline_seconds: Some(60),
+                ..JobEventInput::default()
+            },
+            1_000,
+        );
+        // 情報取得中は接続数を出さず、一時停止もできない。
+        assert_eq!(rows.rows()[0].connections, None);
+        assert!(!rows.rows()[0].can_pause());
+        let note = rows.rows()[0].stall_note(31_000).expect("stall note");
+        assert!(note.contains("最大60秒"));
+        assert!(note.contains("自動で次へ進みます"));
+        rows.apply_event(
+            JobEventInput {
+                job_id: 1,
+                status: "downloading".to_owned(),
+                connections: Some(4),
+                stage: Some("download".to_owned()),
+                ..JobEventInput::default()
+            },
+            32_000,
+        );
+        assert_eq!(rows.rows()[0].connections, Some(4));
+        assert!(rows.rows()[0].can_pause());
+        assert_eq!(rows.rows()[0].stage_deadline_seconds, None);
+        rows.apply_event(
+            JobEventInput {
+                job_id: 2,
+                status: "queued".to_owned(),
+                stage: Some("queued".to_owned()),
+                wait_reason: Some("枠待ちです".to_owned()),
+                ..JobEventInput::default()
+            },
+            32_000,
+        );
+        assert_eq!(rows.rows()[1].wait_reason.as_deref(), Some("枠待ちです"));
     }
 }

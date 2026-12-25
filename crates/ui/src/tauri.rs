@@ -54,6 +54,58 @@ pub struct ProgressEvent {
     /// ジョブが動き始めてからの経過秒数。
     #[serde(default)]
     pub elapsed_seconds: Option<u64>,
+    /// 現在の段階（explore / info / fallback / download / process等）。
+    #[serde(default)]
+    pub stage: Option<String>,
+    /// 現在の段階の期限（秒）。過ぎると自動で次へ進む。
+    #[serde(default)]
+    pub stage_deadline_seconds: Option<u64>,
+    /// 待機の理由（同時実行数の枠待ち等）。
+    #[serde(default)]
+    pub wait_reason: Option<String>,
+}
+
+/// yt-dlp更新の状態（コアのYtDlpUpdateStateと同じ形）。
+#[derive(Debug, Clone, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // 画面表示用の状態そのもの
+pub struct YtDlpUpdateState {
+    #[serde(default)]
+    pub current_version: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub bundled_version: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub last_checked_at_unix_seconds: Option<u64>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub previous_version: Option<String>,
+    #[serde(default)]
+    pub has_previous: bool,
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default)]
+    pub signature_verification: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// yt-dlp更新の進捗（イベント `ytdlp-update-progress`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct YtDlpUpdateProgress {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub percent: Option<f64>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// ページや直接リンクから見つかった保存候補1件。
@@ -402,6 +454,35 @@ pub fn listen_update_progress(on_event: impl FnMut(UpdateProgress) + 'static) {
     let _ = listen_fn.call2(
         &event_api,
         &JsValue::from_str("update-progress"),
+        closure.as_ref().unchecked_ref(),
+    );
+    closure.forget();
+}
+
+/// yt-dlp更新進捗イベントを受け取る。アプリの寿命の間ずっと有効。
+pub fn listen_ytdlp_update_progress(on_event: impl FnMut(YtDlpUpdateProgress) + 'static) {
+    let Some(tauri) = tauri_global() else {
+        return;
+    };
+    let Ok(event_api) = js_sys::Reflect::get(&tauri, &JsValue::from_str("event")) else {
+        return;
+    };
+    let Ok(listen_fn) = js_sys::Reflect::get(&event_api, &JsValue::from_str("listen"))
+        .and_then(wasm_bindgen::JsCast::dyn_into::<js_sys::Function>)
+    else {
+        return;
+    };
+    let mut on_event = on_event;
+    let closure = Closure::wrap(Box::new(move |event: JsValue| {
+        if let Ok(payload) = js_sys::Reflect::get(&event, &JsValue::from_str("payload")) {
+            if let Ok(progress) = serde_wasm_bindgen::from_value::<YtDlpUpdateProgress>(payload) {
+                on_event(progress);
+            }
+        }
+    }) as Box<dyn FnMut(JsValue)>);
+    let _ = listen_fn.call2(
+        &event_api,
+        &JsValue::from_str("ytdlp-update-progress"),
         closure.as_ref().unchecked_ref(),
     );
     closure.forget();

@@ -32,6 +32,8 @@ Android版には次のソフトウェアを同梱します。各ライセンス�
 Rustクレート（Tauri、Leptos、serde、ureq、rustls等）は crates.io 公式配布を
 版固定で利用しています。各クレートのライセンスは `Cargo.lock` と
 各クレートの配布物に記載されています。主なものは MIT / Apache-2.0 です。
+yt-dlp更新の署名検証には純RustのOpenPGP実装 `pgp`（rPGP、MIT OR
+Apache-2.0）を使います。
 
 ## アイコン
 

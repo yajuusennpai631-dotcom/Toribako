@@ -122,14 +122,23 @@ impl DirectControl {
     fn wait_while_paused(&self) -> Result<(), DirectError> {
         while self.paused.load(Ordering::SeqCst) {
             if self.is_cancelled() {
-                return Err(DirectError::Cancelled);
+                return Err(self.cancel_error());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         if self.is_cancelled() {
-            return Err(DirectError::Cancelled);
+            return Err(self.cancel_error());
         }
         Ok(())
+    }
+
+    /// キャンセル理由を、利用者の操作か時間切れかで分けて返す。
+    fn cancel_error(&self) -> DirectError {
+        if self.is_timed_out() {
+            DirectError::TimedOut
+        } else {
+            DirectError::Cancelled
+        }
     }
 
     fn sleep_interruptible(&self, duration: Duration) -> Result<(), DirectError> {
@@ -164,6 +173,10 @@ pub struct DirectDownloadOptions {
     pub expected_sha256: Option<String>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
+    /// 操作全体の期限。Noneなら全体期限なし（ダウンロード本体の既定）。
+    /// ページ探索・候補確認・小さい応答の取得では、呼び出し側が
+    /// 指定しなくても短い期限が入る。期限を過ぎるとTimedOutになる。
+    pub overall_timeout: Option<Duration>,
     /// 送ってよい追加ヘッダー（User-Agent等）。認証情報系は拒否する。
     /// メモリ上だけに置き、保存・ログ出力はしない。
     pub extra_headers: Vec<(String, String)>,
@@ -191,6 +204,7 @@ impl Default for DirectDownloadOptions {
             expected_sha256: None,
             connect_timeout: Duration::from_secs(20),
             read_timeout: Duration::from_secs(60),
+            overall_timeout: None,
             extra_headers: Vec::new(),
             allowed_hosts: None,
             max_total_bytes: Some(DEFAULT_MAX_DOWNLOAD_BYTES),
@@ -595,6 +609,8 @@ struct HttpClient {
     agent: ureq::Agent,
     guard: DestinationGuard,
     extra_headers: Vec<(String, String)>,
+    /// 操作全体の期限。リダイレクトのたびと本文読み取りの合間に確認する。
+    deadline: Option<Instant>,
 }
 
 struct FetchedResponse {
@@ -621,6 +637,30 @@ impl HttpClient {
                 options.allowed_hosts.as_deref(),
             ),
             extra_headers: options.extra_headers.clone(),
+            deadline: options
+                .overall_timeout
+                .map(|timeout| Instant::now() + timeout),
+        }
+    }
+
+    /// キャンセル・一時停止・全体期限を確認する。
+    /// 一時停止中でも全体期限は進む（探索や小さい取得で
+    /// 一時停止のまま無期限に止まらないため）。
+    fn check(&self, control: &DirectControl) -> DirectResult<()> {
+        loop {
+            if control.is_cancelled() {
+                return Err(control.cancel_error());
+            }
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(DirectError::TimedOut);
+            }
+            if !control.is_paused() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -633,7 +673,7 @@ impl HttpClient {
     ) -> DirectResult<FetchedResponse> {
         let mut current = url.clone();
         for _ in 0..=5 {
-            control.wait_while_paused()?;
+            self.check(control)?;
             self.guard.validate(&current)?;
             let mut request = self.agent.get(current.as_str());
             for (name, value) in &self.extra_headers {
@@ -644,6 +684,7 @@ impl HttpClient {
             }
             match request.call() {
                 Ok(response) => {
+                    self.check(control)?;
                     let status = response.status();
                     if matches!(status, 301 | 302 | 303 | 307 | 308) {
                         let Some(location) = response.header("Location") else {
@@ -1073,7 +1114,7 @@ fn download_segment_once(
     let mut written = 0_u64;
     partial_bytes.store(0, Ordering::Relaxed);
     loop {
-        control.wait_while_paused()?;
+        client.check(control)?;
         let read = reader
             .read(&mut buffer)
             .map_err(|_| DirectError::message("途中で切断されました"))?;
@@ -1278,9 +1319,7 @@ fn download_segmented(
             let limiter = &limiter;
             handles.push(scope.spawn(move || -> DirectResult<()> {
                 loop {
-                    if control.is_cancelled() {
-                        return Err(DirectError::Cancelled);
-                    }
+                    client.check(control)?;
                     let index = next_segment.fetch_add(1, Ordering::SeqCst);
                     if index >= segment_count {
                         return Ok(());
@@ -1397,7 +1436,7 @@ fn download_single(
             let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
             let mut written = 0_u64;
             loop {
-                control.wait_while_paused()?;
+                client.check(control)?;
                 let read = reader
                     .read(&mut buffer)
                     .map_err(|_| DirectError::message("途中で切断されました"))?;
@@ -1584,14 +1623,70 @@ pub struct PageExploration {
     pub candidates: Vec<String>,
 }
 
+/// 探索・候補確認・小さい応答の取得用に、全体期限と接続・読み取り
+/// タイムアウトを短くする。呼び出し側が明示した値は、それより
+/// 長くしない範囲で尊重する。
+fn short_operation_options(
+    options: &DirectDownloadOptions,
+    overall: Duration,
+) -> DirectDownloadOptions {
+    let mut options = options.clone();
+    options.overall_timeout = Some(
+        options
+            .overall_timeout
+            .map_or(overall, |existing| existing.min(overall)),
+    );
+    options.connect_timeout = options.connect_timeout.min(Duration::from_secs(10));
+    options.read_timeout = options.read_timeout.min(Duration::from_secs(10));
+    options
+}
+
+/// 本文を小分けに読み、合間にキャンセルと全体期限を確認する。
+/// `read_to_end` では、遅いサーバー相手にキャンセルが
+/// 読み取りタイムアウトまで遅れるため使わない。
+fn read_body_limited(
+    client: &HttpClient,
+    response: ureq::Response,
+    max_bytes: u64,
+    control: &DirectControl,
+) -> DirectResult<Vec<u8>> {
+    let mut reader = response.into_reader().take(max_bytes.saturating_add(1));
+    let mut body = Vec::new();
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        client.check(control)?;
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|_| DirectError::message("読み取りに失敗しました"))?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&buffer[..read]);
+        if body.len() as u64 > max_bytes {
+            return Err(DirectError::message("応答が大きすぎます"));
+        }
+    }
+    client.check(control)?;
+    Ok(body)
+}
+
+/// ページ探索の全体期限。リダイレクトや遅い本文で
+/// 1件が全体を止めないための上限。
+pub const EXPLORE_PAGE_TIMEOUT_SECONDS: u64 = 25;
+/// 候補の大きさ確認の全体期限。
+pub const PROBE_MEDIA_TIMEOUT_SECONDS: u64 = 15;
+
 /// ページURLならHTML内のメディアURL候補とタイトルを返す。
-/// HTMLでなければ `None`。
+/// HTMLでなければ `None`。全体期限は25秒で、過ぎるとTimedOutになる。
 pub fn explore_page(
     url_text: &str,
     options: &DirectDownloadOptions,
     control: &Arc<DirectControl>,
 ) -> DirectResult<Option<PageExploration>> {
-    let options = options.validated()?;
+    let options = short_operation_options(
+        &options.validated()?,
+        Duration::from_secs(EXPLORE_PAGE_TIMEOUT_SECONDS),
+    );
     let client = HttpClient::new(&options);
     let url = parse_and_validate(url_text, &client.guard)?;
     let fetched = client.get(&url, Some((0, MAX_PAGE_BYTES - 1)), control)?;
@@ -1602,12 +1697,14 @@ pub fn explore_page(
     if !is_html {
         return Ok(None);
     }
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .take(MAX_PAGE_BYTES)
-        .read_to_end(&mut body)
-        .map_err(|_| DirectError::message("ページの読み取りに失敗しました"))?;
+    // 上限まで読めた分で候補を探す（大きすぎるページは切り捨て）。
+    let body = match read_body_limited(&client, response, MAX_PAGE_BYTES, control) {
+        Ok(body) => body,
+        Err(DirectError::Message(text)) if text == "応答が大きすぎます" => {
+            return Err(DirectError::message("ページが大きすぎます"));
+        }
+        Err(error) => return Err(error),
+    };
     let html = String::from_utf8_lossy(&body);
     Ok(Some(PageExploration {
         title: find_title(&html),
@@ -1640,7 +1737,10 @@ pub fn probe_media(
     options: &DirectDownloadOptions,
     control: &Arc<DirectControl>,
 ) -> DirectResult<MediaProbe> {
-    let options = options.validated()?;
+    let options = short_operation_options(
+        &options.validated()?,
+        Duration::from_secs(PROBE_MEDIA_TIMEOUT_SECONDS),
+    );
     let client = HttpClient::new(&options);
     let url = parse_and_validate(url_text, &client.guard)?;
     let probe_result = probe(&client, &url, control)?;
@@ -1650,15 +1750,16 @@ pub fn probe_media(
     })
 }
 
-/// 上限付きでテキストを取得する（アプリ更新のリリース情報確認用）。
+/// 上限付きでバイト列を取得する（更新確認の小さい応答用）。
 /// 接続先の安全確認と許可ホスト確認は取得時と同じ経路を通る。
-pub fn fetch_text_limited(
+/// 全体期限は、呼び出し側の指定が無ければ30秒。
+pub fn fetch_bytes_limited(
     url_text: &str,
     max_bytes: u64,
     options: &DirectDownloadOptions,
     control: &Arc<DirectControl>,
-) -> DirectResult<String> {
-    let options = options.validated()?;
+) -> DirectResult<Vec<u8>> {
+    let options = short_operation_options(&options.validated()?, Duration::from_secs(30));
     let client = HttpClient::new(&options);
     let url = parse_and_validate(url_text, &client.guard)?;
     let fetched = client.get(&url, None, control)?;
@@ -1669,15 +1770,17 @@ pub fn fetch_text_limited(
             response.status()
         )));
     }
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .take(max_bytes + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| DirectError::message("読み取りに失敗しました"))?;
-    if body.len() as u64 > max_bytes {
-        return Err(DirectError::message("応答が大きすぎます"));
-    }
+    read_body_limited(&client, response, max_bytes, control)
+}
+
+/// 上限付きでテキストを取得する（アプリ更新のリリース情報確認用）。
+pub fn fetch_text_limited(
+    url_text: &str,
+    max_bytes: u64,
+    options: &DirectDownloadOptions,
+    control: &Arc<DirectControl>,
+) -> DirectResult<String> {
+    let body = fetch_bytes_limited(url_text, max_bytes, options, control)?;
     String::from_utf8(body).map_err(|_| DirectError::message("応答を読み取れませんでした"))
 }
 

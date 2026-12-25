@@ -1682,3 +1682,27 @@ p.stall-note {
   text-overflow: clip;
   white-space: normal;
 }
+
+.duplicate-chip {
+  align-self: flex-start;
+  flex: none;
+  width: fit-content;
+  padding: 2px 8px;
+  border: 1px solid var(--gold);
+  border-radius: 999px;
+  color: var(--gold);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.job-stage {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.ytdlp-progress {
+  margin: 12px 16px 0;
+}

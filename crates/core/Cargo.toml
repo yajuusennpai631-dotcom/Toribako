@@ -1,6 +1,6 @@
 [package]
 name = "seal-rust-core"
-version = "0.1.8"
+version = "0.1.9"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,6 +11,9 @@ default = []
 # すずめ便（Suzumebin）直接取得エンジン。HTTP取得を含むため、
 # wasm画面では有効にしない。
 direct-download = ["dep:ureq", "dep:url", "dep:sha2"]
+# yt-dlp更新のOpenPGP署名検証。エンジンでのみ有効にし、
+# wasm画面へは入れない。
+ytdlp-signature = ["dep:pgp"]
 
 [dependencies]
 serde.workspace = true
@@ -18,6 +21,7 @@ serde_json.workspace = true
 ureq = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+pgp = { workspace = true, optional = true }
 
 [lints]
 workspace = true

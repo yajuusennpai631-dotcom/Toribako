@@ -312,6 +312,76 @@ impl PlaylistEntry {
     }
 }
 
+/// プレイリスト項目の同一性キー。`media_id` を優先し、無ければ
+/// 項目URLを使う。どちらも無ければNone（同一判定できない）。
+#[must_use]
+pub fn playlist_entry_key(entry: &PlaylistEntry) -> Option<String> {
+    entry
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("id:{id}"))
+        .or_else(|| {
+            entry
+                .entry_url()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(|url| format!("url:{url}"))
+        })
+}
+
+/// 一覧の中で重複している項目の位置（0始まり）を返す。
+/// 同じ曲が2回入っているプレイリストで、画面に印を付けるために使う。
+/// 重複を勝手に除去はしない（意図して2回入れる場合があるため）。
+#[must_use]
+pub fn duplicate_playlist_positions(entries: &[PlaylistEntry]) -> Vec<bool> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for entry in entries {
+        if let Some(key) = playlist_entry_key(entry) {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            playlist_entry_key(entry)
+                .and_then(|key| counts.get(&key).copied())
+                .is_some_and(|count| count > 1)
+        })
+        .collect()
+}
+
+/// 再取得した一覧へ、前回の選択を引き継ぐ。
+/// `media_id`（無ければ項目URL）で照合し、見つからない新しい項目は
+/// 選択済みにする。前回が空なら全件選択。
+#[must_use]
+pub fn preserve_playlist_selection(
+    previous_entries: &[PlaylistEntry],
+    previous_selected: &[bool],
+    entries: &[PlaylistEntry],
+) -> Vec<bool> {
+    if previous_entries.is_empty() {
+        return vec![true; entries.len()];
+    }
+    let mut previous: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for (entry, selected) in previous_entries.iter().zip(previous_selected.iter()) {
+        if let Some(key) = playlist_entry_key(entry) {
+            // 重複項目は、どれか1つでも外れていれば外れた扱いにする。
+            let slot = previous.entry(key).or_insert(*selected);
+            *slot = *slot && *selected;
+        }
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            playlist_entry_key(entry)
+                .and_then(|key| previous.get(&key).copied())
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
 /// yt-dlpの動画情報JSONを解析する。
 ///
 /// 先頭に警告などの行が混ざっていても、最初の `{` から読む。
@@ -689,5 +759,27 @@ mod tests {
         assert_eq!(format_duration(3723.0).as_deref(), Some("1:02:03"));
         assert_eq!(format_duration(-1.0), None);
         assert_eq!(format_duration(f64::NAN), None);
+    }
+    #[test]
+    fn duplicate_and_preserve_playlist_selection() {
+        let entry = |id: &str| PlaylistEntry {
+            id: Some(id.to_owned()),
+            ..PlaylistEntry::default()
+        };
+        let previous = vec![entry("a"), entry("b"), entry("a")];
+        assert_eq!(
+            duplicate_playlist_positions(&previous),
+            vec![true, false, true]
+        );
+        // 再取得で順序が変わってもmedia_idで選択を引き継ぎ、新規は選択済み。
+        let entries = vec![entry("b"), entry("c"), entry("a")];
+        assert_eq!(
+            preserve_playlist_selection(&previous, &[true, false, false], &entries),
+            vec![false, true, false]
+        );
+        assert_eq!(
+            preserve_playlist_selection(&[], &[], &entries),
+            vec![true, true, true]
+        );
     }
 }

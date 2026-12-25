@@ -114,6 +114,8 @@ struct Poll {
     done: bool,
     exit_code: i64,
     lines: Vec<String>,
+    /// 抽出中の作業行（情報JSONとは分けて届く）。
+    activity_lines: Vec<String>,
     error: Option<String>,
     stage: String,
     cancelled: bool,
@@ -134,10 +136,20 @@ fn poll(process_id: &str) -> Result<Poll, String> {
                 .collect()
         })
         .unwrap_or_default();
+    let activity_lines = value["activityLines"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(Poll {
         done: value["done"].as_bool().unwrap_or(false),
         exit_code: value["exitCode"].as_i64().unwrap_or(-1),
         lines,
+        activity_lines,
         error: value["error"].as_str().map(str::to_owned),
         stage: value["stage"].as_str().unwrap_or("running").to_owned(),
         cancelled: value["cancelled"].as_bool().unwrap_or(false),
@@ -150,11 +162,13 @@ fn poll(process_id: &str) -> Result<Poll, String> {
 /// PC版と同じく、キャンセルとタイムアウトでプロセスを止める。
 /// エンジン初期化待ち（stage=initializing）はタイムアウトへ含めない。
 /// 情報JSONは行ではなく全体で受け取り、切り捨てずにコールバックへ渡す。
+#[allow(clippy::too_many_lines)]
 pub fn run_yt_dlp(
     args: &[String],
     limits: &ProcessLimits,
     cancel: &AtomicBool,
     on_line: &mut dyn FnMut(&str),
+    on_activity: &mut dyn FnMut(&str),
 ) -> Result<ProcessResult, String> {
     let process_id = format!(
         "toribako-{}-{}",
@@ -175,6 +189,7 @@ pub fn run_yt_dlp(
     let mut last_output = Instant::now();
     let mut total_bytes = 0_usize;
     let mut stderr_tail: Vec<String> = Vec::new();
+    let mut saw_stdout = false;
 
     let end = loop {
         if cancel.load(Ordering::SeqCst) {
@@ -188,7 +203,7 @@ pub fn run_yt_dlp(
                 break stop_and_wait(&process_id, ProcessEnd::TimedOut);
             }
             if limits
-                .idle_timeout
+                .effective_idle_timeout(saw_stdout)
                 .is_some_and(|timeout| last_output.elapsed() >= timeout)
             {
                 break stop_and_wait(&process_id, ProcessEnd::IdleTimedOut);
@@ -199,6 +214,14 @@ pub fn run_yt_dlp(
                 if running_since.is_none() && state.stage != "initializing" {
                     running_since = Some(Instant::now());
                     last_output = Instant::now();
+                }
+                if !state.lines.is_empty() {
+                    saw_stdout = true;
+                }
+                // 抽出中の作業行は、情報JSONとは分けて届ける。
+                for line in &state.activity_lines {
+                    last_output = Instant::now();
+                    on_activity(line);
                 }
                 let mut oversize = state.info_too_large;
                 // ERROR行は失敗理由として控える（情報取得でも同じ）。
@@ -332,6 +355,39 @@ pub fn direct_notification_cancelled(key: &str) -> bool {
 /// 許可が無い場合は設定画面へ案内し、その旨をエラーとして返す。
 pub fn install_apk(path: &Path) -> Result<String, String> {
     let result = call_engine_string("installApk", &[&path.to_string_lossy()])?;
+    if let Some(error) = result.strip_prefix("ERROR:") {
+        return Err(sanitize_message(error));
+    }
+    Ok(result)
+}
+
+/// yt-dlp入れ替えまわりの状態（JSON文字列）。Kotlin側が実ファイルの
+/// version.py・prefs・同梱版を照合して返す。
+pub fn yt_dlp_info() -> Result<String, String> {
+    call_engine_string("ytDlpInfo", &[])
+}
+
+/// 検証済みyt-dlpファイルを入れ替える。失敗時はKotlin側で前の版へ戻す。
+pub fn yt_dlp_install(path: &Path, version: &str, name: &str) -> Result<String, String> {
+    let result = call_engine_string("ytDlpInstall", &[&path.to_string_lossy(), version, name])?;
+    if let Some(error) = result.strip_prefix("ERROR:") {
+        return Err(sanitize_message(error));
+    }
+    Ok(result)
+}
+
+/// yt-dlpを1世代前の版へ戻す。
+pub fn yt_dlp_rollback() -> Result<String, String> {
+    let result = call_engine_string("ytDlpRollback", &[])?;
+    if let Some(error) = result.strip_prefix("ERROR:") {
+        return Err(sanitize_message(error));
+    }
+    Ok(result)
+}
+
+/// yt-dlpをアプリ同梱版へ戻す。
+pub fn yt_dlp_restore_bundled() -> Result<String, String> {
+    let result = call_engine_string("ytDlpRestoreBundled", &[])?;
     if let Some(error) = result.strip_prefix("ERROR:") {
         return Err(sanitize_message(error));
     }

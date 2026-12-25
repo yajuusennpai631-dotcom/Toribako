@@ -9,10 +9,10 @@
 //! フロントエンドへはshellやファイルシステムの権限を渡さない
 //! （capabilities/default.json参照）。
 
-use seal_rust_core::{AppSettings, MediaCandidate, MediaInfo};
+use seal_rust_core::{AppSettings, MediaCandidate, MediaInfo, YtDlpUpdateState};
 use seal_rust_engine::{
     Engine, HistoryPage, ProgressEvent, StartDownloadOptions, UpdateCheckResult,
-    UpdateDownloadResult, UpdateProgressEvent,
+    UpdateDownloadResult, UpdateProgressEvent, YtDlpUpdateProgressEvent,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -23,6 +23,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 const PROGRESS_EVENT: &str = "download-progress";
 /// 更新ダウンロード進捗イベント名。
 const UPDATE_PROGRESS_EVENT: &str = "update-progress";
+/// yt-dlp更新進捗イベント名。
+const YT_DLP_UPDATE_PROGRESS_EVENT: &str = "ytdlp-update-progress";
 
 struct AppState {
     engine: Arc<Engine>,
@@ -80,7 +82,7 @@ fn cancel_fetch_info(state: State<'_, AppState>) -> bool {
     state.engine.cancel_fetch_info()
 }
 
-/// 設定画面へ出す版情報。yt-dlp更新機能は入れていないため表示だけ。
+/// 設定画面へ出す版情報。
 #[derive(Serialize)]
 struct AppInfo {
     app_version: String,
@@ -195,6 +197,77 @@ async fn download_update(
     .map_err(|error| format!("更新ダウンロードに失敗しました: {error}"))?
 }
 
+/// yt-dlpの現在の状態（同梱／更新済み、最新版、最終確認等）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn ytdlp_state(state: State<'_, AppState>) -> Result<YtDlpUpdateState, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.yt_dlp_state())
+        .await
+        .map_err(|error| format!("yt-dlpの状態確認に失敗しました: {error}"))
+}
+
+/// yt-dlpの最新版を確認する。自動確認は知らせるだけ。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn check_ytdlp_update(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<YtDlpUpdateState, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.check_ytdlp_update(force.unwrap_or(false)))
+        .await
+        .map_err(|error| format!("yt-dlp更新確認に失敗しました: {error}"))
+}
+
+/// yt-dlp更新の取得先チャンネル（stable / nightly）を変える。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+fn set_ytdlp_channel(
+    state: State<'_, AppState>,
+    channel: String,
+) -> Result<YtDlpUpdateState, String> {
+    state.engine.set_ytdlp_channel(&channel)
+}
+
+/// yt-dlpを検証付きで最新版へ更新する。進捗は
+/// `ytdlp-update-progress` イベントで送る。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn update_ytdlp(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<YtDlpUpdateState, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.update_ytdlp(move |event: YtDlpUpdateProgressEvent| {
+            let _ = app.emit(YT_DLP_UPDATE_PROGRESS_EVENT, event);
+        })
+    })
+    .await
+    .map_err(|error| format!("yt-dlp更新に失敗しました: {error}"))?
+}
+
+/// yt-dlpを1世代前の版へ戻す。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn rollback_ytdlp(state: State<'_, AppState>) -> Result<YtDlpUpdateState, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.rollback_ytdlp())
+        .await
+        .map_err(|error| format!("yt-dlpを戻す処理に失敗しました: {error}"))?
+}
+
+/// yt-dlpをアプリ同梱版へ戻す。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn restore_bundled_ytdlp(state: State<'_, AppState>) -> Result<YtDlpUpdateState, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.restore_bundled_ytdlp())
+        .await
+        .map_err(|error| format!("yt-dlpを戻す処理に失敗しました: {error}"))?
+}
+
 /// ダウンロード済み更新APKのインストール画面を開く。
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
@@ -263,6 +336,12 @@ pub fn run() {
             check_update,
             download_update,
             install_update,
+            ytdlp_state,
+            check_ytdlp_update,
+            set_ytdlp_channel,
+            update_ytdlp,
+            rollback_ytdlp,
+            restore_bundled_ytdlp,
             take_shared_url,
             read_clipboard,
             list_history,

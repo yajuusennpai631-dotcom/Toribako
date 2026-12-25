@@ -27,7 +27,8 @@ mod android;
 pub use android::{
     direct_notification_cancelled, direct_notification_start, direct_notification_stop,
     direct_notification_update, install_apk, publish_to_downloads, read_clipboard_text, run_yt_dlp,
-    take_shared_text, yt_dlp_version,
+    take_shared_text, yt_dlp_info, yt_dlp_install, yt_dlp_restore_bundled, yt_dlp_rollback,
+    yt_dlp_version,
 };
 
 /// ダウンロード出力の1行として受け付ける上限（バイト）。
@@ -36,11 +37,34 @@ pub const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
 #[cfg(not(target_os = "android"))]
 const MAX_STDERR_LINES: usize = 20;
 
+/// 抽出段階（最初の標準出力が来るまで）の無出力期限（秒）。
+/// 応答しない取得先で1件が全体を止めないよう、ダウンロード中の
+/// 無出力期限より短くする。過ぎたらその曲は失敗にして次へ進む。
+pub const EXTRACTION_IDLE_TIMEOUT_SECONDS: u64 = 60;
+
 pub struct ProcessLimits {
     pub overall_timeout: Option<Duration>,
     pub idle_timeout: Option<Duration>,
+    /// 最初の標準出力が来るまでの無出力期限。抽出段階用で、
+    /// `idle_timeout` より短い場合にこちらが効く。
+    pub extraction_idle_timeout: Option<Duration>,
     pub max_line_bytes: usize,
     pub max_total_bytes: Option<usize>,
+}
+
+impl ProcessLimits {
+    /// 今の段階で効く無出力期限。
+    #[must_use]
+    pub fn effective_idle_timeout(&self, saw_stdout: bool) -> Option<Duration> {
+        if saw_stdout {
+            return self.idle_timeout;
+        }
+        match (self.idle_timeout, self.extraction_idle_timeout) {
+            (Some(idle), Some(extraction)) => Some(idle.min(extraction)),
+            (Some(idle), None) => Some(idle),
+            (None, extraction) => extraction,
+        }
+    }
 }
 
 /// プロセス終了の情報。Androidでは終了コードだけが得られるため、
@@ -227,6 +251,7 @@ pub fn run_yt_dlp(
     limits: &ProcessLimits,
     cancel: &AtomicBool,
     on_line: &mut dyn FnMut(&str),
+    on_activity: &mut dyn FnMut(&str),
 ) -> Result<ProcessResult, String> {
     let mut guard = ChildGuard {
         child: Some(spawn_yt_dlp(args)?),
@@ -251,6 +276,7 @@ pub fn run_yt_dlp(
     let mut total_bytes = 0_usize;
     let mut stderr_tail: Vec<String> = Vec::new();
     let mut stdout_closed = false;
+    let mut saw_stdout = false;
 
     let end = loop {
         if cancel.load(Ordering::SeqCst) {
@@ -263,7 +289,7 @@ pub fn run_yt_dlp(
             break ProcessEnd::TimedOut;
         }
         if limits
-            .idle_timeout
+            .effective_idle_timeout(saw_stdout)
             .is_some_and(|timeout| last_output.elapsed() >= timeout)
         {
             break ProcessEnd::IdleTimedOut;
@@ -271,6 +297,7 @@ pub fn run_yt_dlp(
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(ReaderMessage::Stdout(line)) => {
                 last_output = Instant::now();
+                saw_stdout = true;
                 total_bytes += line.len() + 1;
                 if limits
                     .max_total_bytes
@@ -282,6 +309,8 @@ pub fn run_yt_dlp(
             }
             Ok(ReaderMessage::Stderr(line)) => {
                 last_output = Instant::now();
+                // 抽出中の行を捨てず、作業内容として画面へ届ける。
+                on_activity(&line);
                 let cleaned = sanitize_message(&line);
                 if !cleaned.is_empty() {
                     stderr_tail.push(cleaned);
@@ -389,23 +418,52 @@ pub fn poll_chunks_to_deliver<'a>(
 }
 
 /// yt-dlpの出力を文字列として受け取る（動画情報取得用）。
+/// 抽出中の無出力期限は既定で60秒。
+#[cfg(not(target_os = "android"))]
 pub fn capture_yt_dlp(
     args: &[String],
     timeout: Duration,
     cancel: &AtomicBool,
     max_total_bytes: usize,
 ) -> Result<String, String> {
+    capture_yt_dlp_activity(
+        args,
+        timeout,
+        Duration::from_secs(EXTRACTION_IDLE_TIMEOUT_SECONDS),
+        cancel,
+        max_total_bytes,
+        &mut |_| {},
+    )
+}
+
+/// 情報取得の本体。抽出中の行は `on_activity` へ渡し、
+/// 無出力が `idle_timeout` 続いたら止める（全体期限とは別）。
+pub fn capture_yt_dlp_activity(
+    args: &[String],
+    timeout: Duration,
+    idle_timeout: Duration,
+    cancel: &AtomicBool,
+    max_total_bytes: usize,
+    on_activity: &mut dyn FnMut(&str),
+) -> Result<String, String> {
     let mut output = String::new();
     let limits = ProcessLimits {
         overall_timeout: Some(timeout),
-        idle_timeout: None,
+        idle_timeout: Some(idle_timeout),
+        extraction_idle_timeout: Some(idle_timeout),
         max_line_bytes: max_total_bytes,
         max_total_bytes: Some(max_total_bytes),
     };
-    let result = run_yt_dlp(args, &limits, cancel, &mut |line| {
-        output.push_str(line);
-        output.push('\n');
-    })?;
+    let result = run_yt_dlp(
+        args,
+        &limits,
+        cancel,
+        &mut |line| {
+            output.push_str(line);
+            output.push('\n');
+        },
+        on_activity,
+    )?;
     match result.end {
         ProcessEnd::Exited(status) if status.success => Ok(output),
         ProcessEnd::Exited(status) => {
@@ -416,7 +474,10 @@ pub fn capture_yt_dlp(
             "動画情報の取得がタイムアウトしました（{}秒）",
             timeout.as_secs()
         )),
-        ProcessEnd::IdleTimedOut => Err("動画情報の取得で出力が止まりました".to_owned()),
+        ProcessEnd::IdleTimedOut => Err(format!(
+            "抽出中に{}秒出力がなかったため止めました。次の曲へ進みます",
+            idle_timeout.as_secs()
+        )),
         ProcessEnd::OutputTooLarge => Err(format!(
             "動画情報が大きすぎます（上限{}MiB）。プレイリストの件数が多すぎる可能性があります",
             max_total_bytes / (1024 * 1024)

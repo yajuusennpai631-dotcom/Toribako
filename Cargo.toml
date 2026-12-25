@@ -37,6 +37,11 @@ ndk-context = "=0.1.1"
 ureq = "=2.12.1"
 url = "=2.5.9"
 sha2 = "=0.11.3"
+# crates.io公式配布。MIT OR Apache-2.0。作者dignifiedquire、リポジトリ
+# rpgp/rpgpの純Rust OpenPGP実装。yt-dlp更新のSHA2-256SUMS署名検証にだけ
+# 使い、coreのytdlp-signature機能を有効にしたときだけ入る（wasm画面へは
+# 漏れない）。版は固定し、更新時は実リリースの署名フィクスチャで再確認する。
+pgp = { version = "=0.21.1", default-features = false }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -2 }

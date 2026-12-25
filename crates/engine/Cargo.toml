@@ -1,6 +1,6 @@
 [package]
 name = "seal-rust-engine"
-version = "0.1.8"
+version = "0.1.9"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ description = "yt-dlp process engine for Toribako (Seal Rust reimplementation)"
 publish = false
 
 [dependencies]
-seal-rust-core = { path = "../core", features = ["direct-download"] }
+seal-rust-core = { path = "../core", features = ["direct-download", "ytdlp-signature"] }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -16,14 +16,18 @@
 //! - アプリ更新の取得先は`GitHub`公式ドメインだけに限定する
 
 mod process;
+mod ytdlp;
 
+#[cfg(not(target_os = "android"))]
+use process::capture_yt_dlp;
 use process::{
-    capture_yt_dlp, failure_message, run_yt_dlp, sanitize_message, ProcessEnd, ProcessLimits,
-    MAX_OUTPUT_LINE_BYTES,
+    capture_yt_dlp_activity, failure_message, run_yt_dlp, sanitize_message, ProcessEnd,
+    ProcessLimits, EXTRACTION_IDLE_TIMEOUT_SECONDS, MAX_OUTPUT_LINE_BYTES,
 };
 use seal_rust_core::direct::{
     download_direct, explore_page, fetch_text_limited, probe_media, suggested_file_name,
     DirectControl, DirectDownloadOptions, DirectError, DirectProgressStatus,
+    EXPLORE_PAGE_TIMEOUT_SECONDS,
 };
 #[cfg(not(target_os = "android"))]
 use seal_rust_core::external_downloader_available;
@@ -74,6 +78,9 @@ pub struct StartDownloadOptions {
     /// ダウンローダーの上書き（standard / aria2c / suzumebin）。
     /// 無ければ保存済み設定を使う。
     pub downloader: Option<ExternalDownloader>,
+    /// プレイリスト項目から展開された1件かどうか（内部用）。
+    /// すずめ便ではページ探索を飛ばすために使う。
+    pub playlist_item: Option<bool>,
 }
 
 /// プレイリスト項目1件の指定（画面が取得済み一覧から渡す）。
@@ -185,6 +192,12 @@ pub struct ProgressEvent {
     pub total_jobs: Option<usize>,
     /// 直近の作業内容の要約（抽出中・再試行中等。URLや署名は伏せる）。
     pub activity: Option<String>,
+    /// 現在の段階（explore / info / fallback / download / process）。
+    pub stage: Option<String>,
+    /// 現在の段階の期限（秒）。過ぎると自動で次へ進む。
+    pub stage_deadline_seconds: Option<u64>,
+    /// 待機の理由（同時実行数の枠待ち等）。
+    pub wait_reason: Option<String>,
     /// ジョブが動き始めてからの経過秒数。
     pub elapsed_seconds: Option<u64>,
 }
@@ -208,6 +221,9 @@ impl ProgressEvent {
             index: None,
             total_jobs: None,
             activity: None,
+            stage: None,
+            stage_deadline_seconds: None,
+            wait_reason: None,
             elapsed_seconds: None,
         }
     }
@@ -218,11 +234,9 @@ impl ProgressEvent {
             .external_downloader
             .as_str()
             .clone_into(&mut event.downloader);
-        event.connections = match request.external_downloader {
-            ExternalDownloader::Standard => None,
-            ExternalDownloader::Aria2c => Some(request.aria2c_connections),
-            ExternalDownloader::Suzumebin => Some(request.direct_connections),
-        };
+        // 接続数は実際にダウンロードが始まってからだけ入れる。
+        // 抽出中は未使用であり、表示すると進んでいるように見えてしまう。
+        event.connections = None;
         event
     }
 }
@@ -267,6 +281,17 @@ pub struct UpdateDownloadResult {
     pub message: String,
 }
 
+/// yt-dlp更新の進捗イベント（`ytdlp-update-progress`）。
+#[derive(Debug, Clone, Serialize)]
+pub struct YtDlpUpdateProgressEvent {
+    /// `checking` / `downloading` / `verifying` / `installing` /
+    /// `completed` / `failed`
+    pub status: String,
+    pub percent: Option<f64>,
+    pub message: Option<String>,
+    pub version: Option<String>,
+}
+
 /// 署名不一致の案内文。
 pub const UPDATE_SIGNATURE_NOTE: &str =
     "署名が今のアプリと違う場合はインストールできません。その場合は古いアプリを削除してから入れてください（アプリ内のデータは消えます）";
@@ -291,6 +316,8 @@ struct JobControl {
     direct_active: AtomicBool,
     /// すずめ便で扱えず標準へ戻すことが決まったか（一時停止を受け付けない）。
     fallback_decided: AtomicBool,
+    /// ハートビートが送る現在の段階。キャンセル・一時停止でも合わせる。
+    shared_stage: Mutex<Option<SharedStage>>,
 }
 
 impl JobControl {
@@ -300,7 +327,55 @@ impl JobControl {
             direct: DirectControl::new(),
             direct_active: AtomicBool::new(false),
             fallback_decided: AtomicBool::new(false),
+            shared_stage: Mutex::new(None),
         })
+    }
+}
+
+impl JobControl {
+    fn update_shared_stage(&self, stage: &str, activity: &str, deadline: Option<u64>) {
+        let shared = self
+            .shared_stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(shared) = shared {
+            let mut shared_state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stage.clone_into(&mut shared_state.stage);
+            activity.clone_into(&mut shared_state.activity);
+            shared_state.deadline_seconds = deadline;
+        }
+    }
+}
+
+/// ジョブの現在の段階。ハートビートが5秒ごとに同じ内容を送り、
+/// 画面が「止まっている」のか「待っている」のか分かるようにする。
+#[derive(Debug, Clone)]
+struct StageState {
+    status: String,
+    stage: String,
+    activity: String,
+    deadline_seconds: Option<u64>,
+    downloader: String,
+    notice: Option<String>,
+}
+
+type SharedStage = Arc<Mutex<StageState>>;
+
+/// ハートビートスレッドの見張り。落とすとスレッドが終わる。
+struct HeartbeatGuard {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -354,6 +429,8 @@ pub struct Engine {
     /// ローカル確認用。プライベート接続先へのすずめ便取得を許可する。
     /// 既定はfalseで、アプリ側が環境変数で明示したときだけ立てる。
     allow_private_direct: AtomicBool,
+    /// yt-dlp更新の実行中かどうか（二重実行を防ぐ）。
+    ytdlp_updating: AtomicBool,
     /// ワーカーのpanic回復を確認するためのテスト用フック。
     #[cfg(test)]
     panic_next_job: AtomicBool,
@@ -373,12 +450,13 @@ impl Engine {
         app_version: &str,
     ) -> Arc<Self> {
         let max_concurrent =
-            load_settings(&settings_path).map_or(1, |load| load.settings.max_concurrent_downloads);
+            load_settings(&settings_path).map_or(2, |load| load.settings.max_concurrent_downloads);
         Arc::new(Self {
             settings_path,
             history_path,
             app_version: app_version.to_owned(),
             allow_private_direct: AtomicBool::new(false),
+            ytdlp_updating: AtomicBool::new(false),
             #[cfg(test)]
             panic_next_job: AtomicBool::new(false),
             inner: Mutex::new(Inner {
@@ -427,6 +505,9 @@ impl Engine {
                 request.direct_max_bytes_per_second
             }),
             max_total_bytes: Some(settings.effective_max_download_bytes()),
+            // キャンセルの遅れを縮めるため、読み取り待ちを短くする。
+            connect_timeout: Duration::from_secs(15),
+            read_timeout: Duration::from_secs(15),
             ..DirectDownloadOptions::default()
         }
     }
@@ -469,7 +550,7 @@ impl Engine {
     }
 
     /// yt-dlpの版。設定画面の表示用。分からなければNone。
-    /// 更新機能は入れていない（検証なしの差し替えを避けるため）。
+    /// 更新は検証付き更新（ytdlp.rs）で行う。
     #[must_use]
     pub fn yt_dlp_version(&self) -> Option<String> {
         #[cfg(target_os = "android")]
@@ -526,7 +607,7 @@ impl Engine {
             let mut inner = self.lock_inner();
             inner.fetch_cancel = Some(Arc::clone(&cancel));
         }
-        let result = self.fetch_info_with_cancel(url, playlist, &cancel, true);
+        let result = self.fetch_info_with_cancel(url, playlist, &cancel, true, &mut |_| {});
         {
             let mut inner = self.lock_inner();
             if inner
@@ -559,6 +640,7 @@ impl Engine {
         playlist: bool,
         cancel: &Arc<AtomicBool>,
         allow_suzumebin_info: bool,
+        on_activity: &mut dyn FnMut(&str),
     ) -> Result<MediaInfo, String> {
         let settings = self.settings()?;
         validate_url(url).map_err(|error| error.to_string())?;
@@ -571,11 +653,19 @@ impl Engine {
             }
         }
         let args = build_info_args(url, playlist).map_err(|error| error.to_string())?;
-        let output = capture_yt_dlp(
+        // 全体期限に加え、抽出中の無出力期限（60秒）を効かせる。
+        // 抽出中の行は作業内容として届け、止まって見えないようにする。
+        let output = capture_yt_dlp_activity(
             &args,
             Duration::from_secs(settings.info_timeout_seconds),
+            Duration::from_secs(EXTRACTION_IDLE_TIMEOUT_SECONDS),
             cancel,
             MAX_MEDIA_INFO_BYTES,
+            &mut |line| {
+                if let Some(activity) = summarize_activity_line(line) {
+                    on_activity(&activity);
+                }
+            },
         )?;
         parse_media_info(&output).map_err(|error| error.to_string())
     }
@@ -669,6 +759,7 @@ impl Engine {
                     page.title.as_deref(),
                     &page.candidates,
                     settings,
+                    control,
                 );
                 Ok(Some(MediaInfo {
                     title: page
@@ -700,9 +791,29 @@ impl Engine {
         page_title: Option<&str>,
         urls: &[String],
         settings: &AppSettings,
+        control: &Arc<DirectControl>,
     ) -> Vec<MediaCandidate> {
         let options = self.direct_options(settings, None);
-        let control = DirectControl::new();
+        // 大きさ確認は先頭8件を並行に行う。直列だと遅い候補1件で
+        // 全体が止まるため。各probeにも全体期限（15秒）がある。
+        let probe_urls: Vec<String> = urls.iter().take(8).cloned().collect();
+        let sizes: Vec<Option<u64>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = probe_urls
+                .iter()
+                .map(|url| {
+                    let options = &options;
+                    scope.spawn(move || {
+                        probe_media(url, options, control)
+                            .ok()
+                            .and_then(|probe| probe.size_bytes)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
         let mut display = Vec::new();
         let mut records = Vec::new();
         for (index, url) in urls.iter().take(MAX_CANDIDATES).enumerate() {
@@ -721,13 +832,7 @@ impl Engine {
                 (None, None) => format!("候補{}", index + 1),
             };
             // 大きさは先頭の数件だけ確認する（候補が多いページで待たせない）。
-            let size_bytes = if index < 8 {
-                probe_media(url, &options, &control)
-                    .ok()
-                    .and_then(|probe| probe.size_bytes)
-            } else {
-                None
-            };
+            let size_bytes = sizes.get(index).copied().flatten();
             records.push((url.clone(), title, format, size_bytes));
         }
         let mut inner = self.lock_inner();
@@ -782,7 +887,7 @@ impl Engine {
         let options = self.direct_options(&settings, None);
         let control = DirectControl::new();
         if is_direct_media_url(url) {
-            return Ok(self.register_candidates(url, None, &[url.to_owned()], &settings));
+            return Ok(self.register_candidates(url, None, &[url.to_owned()], &settings, &control));
         }
         match explore_page(url, &options, &control) {
             Ok(Some(page)) => Ok(self.register_candidates(
@@ -790,6 +895,7 @@ impl Engine {
                 page.title.as_deref(),
                 &page.candidates,
                 &settings,
+                &control,
             )),
             Ok(None) => Ok(Vec::new()),
             Err(error) => Err(error.to_string()),
@@ -831,6 +937,9 @@ impl Engine {
         if options.playlist_items.is_some() {
             request.playlist_items.clone_from(&options.playlist_items);
             request.playlist = true;
+        }
+        if let Some(value) = options.playlist_item {
+            request.playlist_item = value;
         }
         if let Some(value) = options.embed_subtitles {
             request.embed_subtitles = value;
@@ -889,6 +998,7 @@ impl Engine {
     /// 応答より先に起きることがあるため、画面側は未知ジョブIDの
     /// イベントを一時保持してID登録後に再生すること。
     #[allow(clippy::needless_pass_by_value)] // 項目ごとに複製して使うため所有型で受ける
+    #[allow(clippy::too_many_lines)]
     pub fn start_download(
         self: &Arc<Self>,
         options: StartDownloadOptions,
@@ -932,6 +1042,8 @@ impl Engine {
                     }
                     item_options.playlist_entries = None;
                     item_options.candidate_id = None;
+                    // プレイリスト項目は、すずめ便でページ探索を飛ばす。
+                    item_options.playlist_item = Some(true);
                     item_options.media = Some(MediaIdentity {
                         media_id: entry.media_id.clone(),
                         title: entry.title.clone(),
@@ -958,6 +1070,7 @@ impl Engine {
                 .set_max_concurrent(settings.max_concurrent_downloads);
             // 終了済みジョブの蓄積を整理してから入れる。
             inner.queue.prune_finished();
+            let already_active = inner.queue.summary().running + inner.queue.summary().queued;
             for (position, (request, media, candidate_id)) in plans.into_iter().enumerate() {
                 let mut event = ProgressEvent::for_request(0, "queued", &request);
                 let title = media
@@ -970,6 +1083,17 @@ impl Engine {
                 event.total_jobs = Some(total_jobs);
                 event.title.clone_from(&title);
                 event.activity = Some("待機中".to_owned());
+                event.stage = Some("queued".to_owned());
+                event.wait_reason = Some(
+                    if already_active + position < settings.max_concurrent_downloads {
+                        "まもなく始まります".to_owned()
+                    } else {
+                        format!(
+                        "同時に進める数（{}件）が実行中のため待っています。終わり次第、自動で始まります",
+                        settings.max_concurrent_downloads
+                    )
+                    },
+                );
                 inner.controls.insert(job_id, JobControl::new());
                 inner.callbacks.insert(job_id, callback.clone());
                 inner.job_meta.insert(
@@ -1001,23 +1125,39 @@ impl Engine {
 
     /// ダウンロードをキャンセルする。対象が無ければfalse。
     pub fn cancel_download(&self, job_id: u64) -> bool {
-        let (outcome, callback, identity, request) = {
+        let (outcome, callback, identity, request, last) = {
             let mut inner = self.lock_inner();
             let outcome = inner.queue.cancel(job_id);
             if outcome == CancelOutcome::CancelRunning {
                 if let Some(control) = inner.controls.get(&job_id) {
                     control.cancel.store(true, Ordering::SeqCst);
                     control.direct.cancel();
+                    control.update_shared_stage(
+                        "cancel",
+                        "キャンセルを頼みました。止まるまで少し待ってください",
+                        None,
+                    );
                 }
             }
             let request = inner.queue.job(job_id).map(|job| job.request.clone());
             let callback = inner.callbacks.get(&job_id).cloned();
             let identity = inner.identities.get(&job_id).cloned();
-            (outcome, callback, identity, request)
+            let last = inner.last_progress.get(&job_id).cloned();
+            (outcome, callback, identity, request, last)
         };
         match outcome {
             CancelOutcome::NotFound | CancelOutcome::AlreadyFinished => false,
-            CancelOutcome::CancelRunning => true,
+            CancelOutcome::CancelRunning => {
+                // 止まるまでの間も、頼んだことが分かるように知らせる。
+                if let (Some(callback), Some(mut event)) = (callback, last) {
+                    event.activity =
+                        Some("キャンセルを頼みました。止まるまで少し待ってください".to_owned());
+                    event.stage = Some("cancel".to_owned());
+                    event.stage_deadline_seconds = None;
+                    self.emit(&callback, event);
+                }
+                true
+            }
             CancelOutcome::CancelledWhileQueued => {
                 // プロセスは動いていないので、ここで履歴と通知まで済ませる。
                 if let Some(request) = &request {
@@ -1073,6 +1213,14 @@ impl Engine {
             if control.fallback_decided.load(Ordering::SeqCst) {
                 return false;
             }
+            // 一時停止は、すずめ便で実際にダウンロードしている間だけ。
+            // 情報取得・探索中に押せると、再開まで無期限に止まってしまう。
+            if !control.direct_active.load(Ordering::SeqCst) {
+                return false;
+            }
+            if !paused && !control.direct.is_paused() {
+                return false;
+            }
             (
                 control,
                 job.request.clone(),
@@ -1082,8 +1230,10 @@ impl Engine {
         };
         if paused {
             control.direct.pause();
+            control.update_shared_stage("download", "一時停止中", None);
         } else {
             control.direct.resume();
+            control.update_shared_stage("download", "ダウンロード中", None);
         }
         if let Some(callback) = callback {
             let mut event =
@@ -1093,6 +1243,16 @@ impl Engine {
                 .as_str()
                 .clone_into(&mut event.downloader);
             event.connections = Some(request.direct_connections);
+            event.stage = Some("download".to_owned());
+            event.stage_deadline_seconds = None;
+            event.activity = Some(
+                if paused {
+                    "一時停止中"
+                } else {
+                    "ダウンロード中"
+                }
+                .to_owned(),
+            );
             event.paused = paused;
             event.message = Some(
                 if paused {
@@ -1152,6 +1312,83 @@ impl Engine {
             inner.last_progress.insert(event.job_id, event.clone());
         }
         callback(event);
+    }
+
+    /// 段階を更新して、すぐ画面へ送る。
+    #[allow(clippy::too_many_arguments)]
+    fn emit_stage(
+        &self,
+        job_id: u64,
+        request: &DownloadRequest,
+        callback: &ProgressCallback,
+        shared: &SharedStage,
+        status: &str,
+        stage: &str,
+        activity: &str,
+        deadline_seconds: Option<u64>,
+    ) {
+        {
+            let mut shared_state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.clone_into(&mut shared_state.status);
+            stage.clone_into(&mut shared_state.stage);
+            activity.clone_into(&mut shared_state.activity);
+            shared_state.deadline_seconds = deadline_seconds;
+            request
+                .external_downloader
+                .as_str()
+                .clone_into(&mut shared_state.downloader);
+        }
+        let mut event = ProgressEvent::for_request(job_id, status, request);
+        event.activity = Some(activity.to_owned());
+        event.stage = Some(stage.to_owned());
+        event.stage_deadline_seconds = deadline_seconds;
+        self.emit(callback, event);
+    }
+
+    /// 5秒ごとに現在の段階を送り直す。同じ内容の再送は行モデルの
+    /// 停滞判定をリセットしないため、止まっている場合は注記が出る。
+    fn spawn_heartbeat(
+        self: &Arc<Self>,
+        job_id: u64,
+        callback: &ProgressCallback,
+        shared: &SharedStage,
+    ) -> HeartbeatGuard {
+        let done = Arc::new(AtomicBool::new(false));
+        let engine = Arc::clone(self);
+        let callback = callback.clone();
+        let shared = Arc::clone(shared);
+        let thread_done = Arc::clone(&done);
+        let handle = std::thread::Builder::new()
+            .name(format!("toribako-heartbeat-{job_id}"))
+            .spawn(move || {
+                let mut waited = Duration::ZERO;
+                while !thread_done.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    waited += Duration::from_millis(100);
+                    if waited < Duration::from_secs(5) {
+                        continue;
+                    }
+                    waited = Duration::ZERO;
+                    if thread_done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let state = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let mut event = ProgressEvent::new(job_id, &state.status);
+                    event.downloader = state.downloader;
+                    event.activity = Some(state.activity);
+                    event.stage = Some(state.stage);
+                    event.stage_deadline_seconds = state.deadline_seconds;
+                    event.notice = state.notice;
+                    engine.emit(&callback, event);
+                }
+            })
+            .ok();
+        HeartbeatGuard { done, handle }
     }
 
     fn cleanup_job(&self, job_id: u64) {
@@ -1218,8 +1455,12 @@ impl Engine {
     }
 
     /// 開始できるジョブをワーカースレッドで始める。
+    #[allow(clippy::type_complexity)]
     fn pump(self: &Arc<Self>) {
-        let started: Vec<(u64, DownloadRequest, Arc<JobControl>, ProgressCallback)> = {
+        let (started, queued_events): (
+            Vec<(u64, DownloadRequest, Arc<JobControl>, ProgressCallback)>,
+            Vec<(ProgressCallback, ProgressEvent)>,
+        ) = {
             let mut inner = self.lock_inner();
             inner.queue.prune_finished();
             let mut started = Vec::new();
@@ -1240,8 +1481,35 @@ impl Engine {
                     }
                 }
             }
-            started
+            // 待機中の行へ、待っている理由を送り直す。
+            let max_concurrent = inner.queue.max_concurrent();
+            let mut queued_events = Vec::new();
+            let queued_ids: Vec<u64> = inner
+                .queue
+                .jobs()
+                .iter()
+                .filter(|job| matches!(job.state, DownloadState::Queued))
+                .map(|job| job.id)
+                .collect();
+            for job_id in queued_ids {
+                if let (Some(callback), Some(request)) = (
+                    inner.callbacks.get(&job_id).cloned(),
+                    inner.queue.job(job_id).map(|job| job.request.clone()),
+                ) {
+                    let mut event = ProgressEvent::for_request(job_id, "queued", &request);
+                    event.activity = Some("待機中".to_owned());
+                    event.stage = Some("queued".to_owned());
+                    event.wait_reason = Some(format!(
+                        "同時に進める数（{max_concurrent}件）が実行中のため待っています。終わり次第、自動で始まります"
+                    ));
+                    queued_events.push((callback, event));
+                }
+            }
+            (started, queued_events)
         };
+        for (callback, event) in queued_events {
+            self.emit(&callback, event);
+        }
         for (job_id, request, control, callback) in started {
             let engine = Arc::clone(self);
             let spawn_request = request.clone();
@@ -1276,11 +1544,38 @@ impl Engine {
 
     #[allow(clippy::too_many_lines)]
     fn run_job(
-        &self,
+        self: &Arc<Self>,
         job_id: u64,
         request: &DownloadRequest,
         control: &Arc<JobControl>,
         callback: &ProgressCallback,
+    ) {
+        // 段階とハートビート。探索・情報取得・切り替え・ダウンロードの
+        // どこで待っているかと期限を、5秒ごとに送り直す。
+        let shared_stage: SharedStage = Arc::new(Mutex::new(StageState {
+            status: "fetching_info".to_owned(),
+            stage: "info".to_owned(),
+            activity: "情報を取得中".to_owned(),
+            deadline_seconds: Some(EXTRACTION_IDLE_TIMEOUT_SECONDS),
+            downloader: request.external_downloader.as_str().to_owned(),
+            notice: None,
+        }));
+        *control
+            .shared_stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&shared_stage));
+        let _heartbeat = self.spawn_heartbeat(job_id, callback, &shared_stage);
+        self.run_job_inner(job_id, request, control, callback, &shared_stage);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_job_inner(
+        self: &Arc<Self>,
+        job_id: u64,
+        request: &DownloadRequest,
+        control: &Arc<JobControl>,
+        callback: &ProgressCallback,
+        shared_stage: &SharedStage,
     ) {
         #[cfg(test)]
         assert!(
@@ -1299,14 +1594,17 @@ impl Engine {
                 .and_then(|identity| identity.title.clone());
             let mut event = ProgressEvent::for_request(job_id, "fetching_info", request);
             event.title = identity_title;
+            let suzumebin = request.external_downloader == ExternalDownloader::Suzumebin;
             event.activity = Some(
-                if request.external_downloader == ExternalDownloader::Suzumebin {
+                if suzumebin {
                     "準備中"
                 } else {
                     "情報を取得中"
                 }
                 .to_owned(),
             );
+            event.stage = Some(if suzumebin { "prepare" } else { "info" }.to_owned());
+            event.stage_deadline_seconds = Some(EXTRACTION_IDLE_TIMEOUT_SECONDS);
             event.elapsed_seconds = Some(0);
             self.emit(callback, event);
         }
@@ -1335,9 +1633,28 @@ impl Engine {
             && request.external_downloader != ExternalDownloader::Suzumebin
             && !cancel.load(Ordering::SeqCst)
         {
-            if let Ok(info) =
-                self.fetch_info_with_cancel(&request.url, request.playlist, &control.cancel, true)
-            {
+            let stage_engine = Arc::clone(self);
+            let stage_callback = callback.clone();
+            let stage_shared = Arc::clone(shared_stage);
+            let stage_request = request.clone();
+            if let Ok(info) = self.fetch_info_with_cancel(
+                &request.url,
+                request.playlist,
+                &control.cancel,
+                true,
+                &mut |activity| {
+                    stage_engine.emit_stage(
+                        job_id,
+                        &stage_request,
+                        &stage_callback,
+                        &stage_shared,
+                        "fetching_info",
+                        "info",
+                        activity,
+                        Some(EXTRACTION_IDLE_TIMEOUT_SECONDS),
+                    );
+                },
+            ) {
                 identity = Some(MediaIdentity::from(&info));
                 let mut inner = self.lock_inner();
                 inner
@@ -1368,7 +1685,15 @@ impl Engine {
         // URLだけ差し替える（履歴には元の要求を使う）。
         let mut standard_request = request.clone();
         if request.external_downloader == ExternalDownloader::Suzumebin {
-            match self.run_suzumebin(job_id, request, &settings, control, callback, &mut identity) {
+            match self.run_suzumebin(
+                job_id,
+                request,
+                &settings,
+                control,
+                callback,
+                &mut identity,
+                shared_stage,
+            ) {
                 SuzumebinOutcome::Done {
                     status,
                     outputs,
@@ -1395,8 +1720,16 @@ impl Engine {
                     if let Some(url) = fallback_url {
                         standard_request.url = url;
                     }
-                    // 標準へ戻したことを画面へ知らせる。
-                    let mut event = ProgressEvent::new(job_id, "downloading");
+                    standard_request.external_downloader = ExternalDownloader::Standard;
+                    // 標準へ戻したことを画面へ知らせる。次に情報取得が始まる。
+                    {
+                        let mut state = shared_stage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.notice = Some(notice.clone());
+                        "standard".clone_into(&mut state.downloader);
+                    }
+                    let mut event = ProgressEvent::new(job_id, "fetching_info");
                     ExternalDownloader::Standard
                         .as_str()
                         .clone_into(&mut event.downloader);
@@ -1404,7 +1737,10 @@ impl Engine {
                     event.paused = false;
                     event.notice = Some(notice.clone());
                     event.message = Some(notice.clone());
-                    event.activity = Some("標準の方法で取得中".to_owned());
+                    event.activity =
+                        Some("すずめ便で扱えないため標準の方法へ切り替え中".to_owned());
+                    event.stage = Some("fallback".to_owned());
+                    event.stage_deadline_seconds = Some(EXTRACTION_IDLE_TIMEOUT_SECONDS);
                     event.title = identity.as_ref().and_then(|media| media.title.clone());
                     self.emit(callback, event);
                     fallback_notice = Some(notice);
@@ -1419,6 +1755,7 @@ impl Engine {
             control,
             callback,
             identity.as_ref(),
+            shared_stage,
         );
         let message = match (fallback_notice, message) {
             (Some(notice), Some(message)) => Some(format!("{notice}（{message}）")),
@@ -1444,15 +1781,16 @@ impl Engine {
 
     /// すずめ便経路。扱えない場合は失敗させずFallbackを返し、
     /// 呼び出し側が標準経路で続ける。
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn run_suzumebin(
-        &self,
+        self: &Arc<Self>,
         job_id: u64,
         request: &DownloadRequest,
         settings: &AppSettings,
         control: &Arc<JobControl>,
         callback: &ProgressCallback,
         identity: &mut Option<MediaIdentity>,
+        shared_stage: &SharedStage,
     ) -> SuzumebinOutcome {
         let candidate_id = self.lock_inner().job_candidates.get(&job_id).cloned();
         let mut extra_headers: Vec<(String, String)> = Vec::new();
@@ -1481,8 +1819,45 @@ impl Engine {
             let name =
                 suggested_file_name(&request.url).unwrap_or_else(|| "download.bin".to_owned());
             (request.url.clone(), name)
+        } else if request.playlist_item || (request.playlist && request.playlist_items.is_some()) {
+            // プレイリスト項目は動画ページであり、HTML探索は無駄で
+            // 停滞の原因になる。情報取得へ直行する。
+            self.emit_stage(
+                job_id,
+                request,
+                callback,
+                shared_stage,
+                "fetching_info",
+                "info",
+                "情報を取得中（プレイリスト項目のためページ探索は省略）",
+                Some(EXTRACTION_IDLE_TIMEOUT_SECONDS),
+            );
+            match self.suzumebin_from_info(
+                job_id,
+                request,
+                control,
+                identity,
+                callback,
+                shared_stage,
+            ) {
+                Ok((target, name, headers)) => {
+                    extra_headers = headers;
+                    (target, name)
+                }
+                Err(outcome) => return outcome,
+            }
         } else {
             // ページ探索。候補1つならそのまま、複数なら候補選択が必要。
+            self.emit_stage(
+                job_id,
+                request,
+                callback,
+                shared_stage,
+                "fetching_info",
+                "explore",
+                "ページを探索中",
+                Some(EXPLORE_PAGE_TIMEOUT_SECONDS),
+            );
             let options = self.direct_options(settings, Some(request));
             match explore_page(&request.url, &options, &control.direct) {
                 Ok(Some(page)) if page.candidates.len() == 1 => {
@@ -1505,6 +1880,7 @@ impl Engine {
                         page.title.as_deref(),
                         &page.candidates,
                         settings,
+                        &control.direct,
                     );
                     return SuzumebinOutcome::Done {
                         status: HistoryStatus::Failed,
@@ -1517,7 +1893,14 @@ impl Engine {
                 }
                 Ok(_) => {
                     // HTMLでない、または候補なし。yt-dlp情報から形式を選ぶ。
-                    match self.suzumebin_from_info(request, control, identity) {
+                    match self.suzumebin_from_info(
+                        job_id,
+                        request,
+                        control,
+                        identity,
+                        callback,
+                        shared_stage,
+                    ) {
                         Ok((target, name, headers)) => {
                             extra_headers = headers;
                             (target, name)
@@ -1537,7 +1920,14 @@ impl Engine {
                             message: Some(error.to_string()),
                         };
                     }
-                    match self.suzumebin_from_info(request, control, identity) {
+                    match self.suzumebin_from_info(
+                        job_id,
+                        request,
+                        control,
+                        identity,
+                        callback,
+                        shared_stage,
+                    ) {
                         Ok((target, name, headers)) => {
                             extra_headers = headers;
                             (target, name)
@@ -1577,6 +1967,17 @@ impl Engine {
             };
         }
         file_name = unique_file_name(&request.output_dir, &file_name);
+        self.emit_stage(
+            job_id,
+            request,
+            callback,
+            shared_stage,
+            "downloading",
+            "download",
+            "ダウンロードを開始します",
+            seconds_to_duration(settings.download_idle_timeout_seconds)
+                .map(|duration| duration.as_secs()),
+        );
         let title = identity.as_ref().and_then(|media| media.title.clone());
         let mut options = self.direct_options(settings, Some(request));
         options.extra_headers = extra_headers;
@@ -1667,6 +2068,8 @@ impl Engine {
                     progress.eta_seconds.map(format_eta)
                 };
                 event.connections = Some(progress.connections);
+                event.stage = Some("download".to_owned());
+                event.stage_deadline_seconds = idle_timeout.map(|duration| duration.as_secs());
                 event.paused = paused;
                 event.activity = Some(
                     if paused {
@@ -1741,13 +2144,48 @@ impl Engine {
 
     /// yt-dlp情報から単一ファイル形式を選ぶ。
     /// 形式の直接URLとヘッダーは戻り値のメモリ上だけに置く。
+    #[allow(clippy::too_many_arguments)]
     fn suzumebin_from_info(
-        &self,
+        self: &Arc<Self>,
+        job_id: u64,
         request: &DownloadRequest,
         control: &Arc<JobControl>,
         identity: &mut Option<MediaIdentity>,
+        callback: &ProgressCallback,
+        shared_stage: &SharedStage,
     ) -> Result<DirectTarget, SuzumebinOutcome> {
-        let info = match self.fetch_info_with_cancel(&request.url, false, &control.cancel, false) {
+        self.emit_stage(
+            job_id,
+            request,
+            callback,
+            shared_stage,
+            "fetching_info",
+            "info",
+            "情報を取得中",
+            Some(EXTRACTION_IDLE_TIMEOUT_SECONDS),
+        );
+        let stage_engine = Arc::clone(self);
+        let stage_callback = callback.clone();
+        let stage_shared = Arc::clone(shared_stage);
+        let stage_request = request.clone();
+        let info = match self.fetch_info_with_cancel(
+            &request.url,
+            false,
+            &control.cancel,
+            false,
+            &mut |activity| {
+                stage_engine.emit_stage(
+                    job_id,
+                    &stage_request,
+                    &stage_callback,
+                    &stage_shared,
+                    "fetching_info",
+                    "info",
+                    activity,
+                    Some(EXTRACTION_IDLE_TIMEOUT_SECONDS),
+                );
+            },
+        ) {
             Ok(info) => info,
             Err(message) => {
                 if control.cancel.load(Ordering::SeqCst) {
@@ -1757,7 +2195,16 @@ impl Engine {
                         message: Some("キャンセルしました".to_owned()),
                     });
                 }
-                let _ = message;
+                // 情報取得が時間切れの場合は、標準経路で抽出をやり直しても
+                // 同じく止まる可能性が高い。この曲は理由を残して失敗にし、
+                // 次の曲へ進む（全体を1件で止めない）。
+                if message.contains("止めました") || message.contains("タイムアウト") {
+                    return Err(SuzumebinOutcome::Done {
+                        status: HistoryStatus::Failed,
+                        outputs: Vec::new(),
+                        message: Some(format!("{message}（この曲は飛ばしました。再試行できます）")),
+                    });
+                }
                 return Err(SuzumebinOutcome::Fallback {
                     notice:
                         "すずめ便で取得できる形式を確認できないため、標準の方法でダウンロードします"
@@ -1798,14 +2245,16 @@ impl Engine {
 
     /// 標準 / aria2c経路（yt-dlp実行）。すずめ便のフォールバック先でもある。
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     fn run_standard(
-        &self,
+        self: &Arc<Self>,
         job_id: u64,
         request: &DownloadRequest,
         settings: &AppSettings,
         control: &Arc<JobControl>,
         callback: &ProgressCallback,
         identity: Option<&MediaIdentity>,
+        shared_stage: &SharedStage,
     ) -> (HistoryStatus, Vec<PathBuf>, Option<String>) {
         let cancel = &control.cancel;
         let title = identity.as_ref().and_then(|media| media.title.clone());
@@ -1823,114 +2272,210 @@ impl Engine {
         let limits = ProcessLimits {
             overall_timeout: seconds_to_duration(settings.download_timeout_seconds),
             idle_timeout: seconds_to_duration(settings.download_idle_timeout_seconds),
+            // 抽出段階（最初の出力まで）は無出力60秒で止めて次へ進む。
+            extraction_idle_timeout: Some(Duration::from_secs(EXTRACTION_IDLE_TIMEOUT_SECONDS)),
             max_line_bytes: MAX_OUTPUT_LINE_BYTES,
             max_total_bytes: None,
         };
-        let mut state = DownloadState::FetchingInfo;
+        self.emit_stage(
+            job_id,
+            request,
+            callback,
+            shared_stage,
+            "fetching_info",
+            "info",
+            "情報を取得中",
+            Some(EXTRACTION_IDLE_TIMEOUT_SECONDS),
+        );
+        if request.external_downloader == ExternalDownloader::Suzumebin {
+            // すずめ便から戻した場合は、方法表示を標準に保つ。
+            let mut state = shared_stage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            "standard".clone_into(&mut state.downloader);
+        }
+        let mut download_state = DownloadState::FetchingInfo;
         let mut outputs: Vec<PathBuf> = Vec::new();
         let mut error_message: Option<String> = None;
         let started_at = Instant::now();
         let mut last_activity: Option<String> = None;
         let mut last_activity_at: Option<Instant> = None;
         // すずめ便から標準へ戻した場合は、方法表示も標準にする。
-        let make_event = |status: &str, activity: Option<String>| {
-            let mut progress = ProgressEvent::for_request(job_id, status, request);
-            if request.external_downloader == ExternalDownloader::Suzumebin {
-                ExternalDownloader::Standard
-                    .as_str()
-                    .clone_into(&mut progress.downloader);
-                progress.connections = None;
-            }
-            progress.title.clone_from(&title);
-            progress.activity = activity;
-            progress.elapsed_seconds = Some(started_at.elapsed().as_secs());
-            progress
+        // 接続数はダウンロード開始後（aria2cのときだけ）見せる。
+        let idle_deadline = seconds_to_duration(settings.download_idle_timeout_seconds)
+            .map(|duration| duration.as_secs());
+        let make_event =
+            |status: &str, stage: &str, activity: Option<String>, deadline: Option<u64>| {
+                let mut progress = ProgressEvent::for_request(job_id, status, request);
+                if request.external_downloader == ExternalDownloader::Suzumebin {
+                    ExternalDownloader::Standard
+                        .as_str()
+                        .clone_into(&mut progress.downloader);
+                }
+                progress.connections = if status == "downloading"
+                    && request.external_downloader == ExternalDownloader::Aria2c
+                {
+                    Some(request.aria2c_connections)
+                } else {
+                    None
+                };
+                progress.title.clone_from(&title);
+                progress.activity = activity;
+                progress.stage = Some(stage.to_owned());
+                progress.stage_deadline_seconds = deadline;
+                progress.elapsed_seconds = Some(started_at.elapsed().as_secs());
+                progress
+            };
+        let update_shared = |status: &str, stage: &str, activity: &str, deadline: Option<u64>| {
+            let mut state = shared_stage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.clone_into(&mut state.status);
+            stage.clone_into(&mut state.stage);
+            activity.clone_into(&mut state.activity);
+            state.deadline_seconds = deadline;
         };
-        let result = run_yt_dlp(&args, &limits, cancel, &mut |line| {
-            let event = parse_output_line(line);
-            state.apply(&event);
-            match &event {
-                DownloadEvent::Progress {
-                    percent,
-                    total,
-                    speed,
-                    eta,
-                } => {
-                    let mut progress = make_event("downloading", Some("ダウンロード中".to_owned()));
-                    progress.percent = Some(*percent);
-                    progress.total.clone_from(total);
-                    progress.speed.clone_from(speed);
-                    progress.eta.clone_from(eta);
-                    last_activity.clone_from(&progress.activity);
-                    last_activity_at = Some(Instant::now());
-                    self.emit(callback, progress);
-                }
-                DownloadEvent::Destination(path) | DownloadEvent::Merging(path) => {
-                    if !outputs.contains(path) {
-                        outputs.push(path.clone());
+        let result = run_yt_dlp(
+            &args,
+            &limits,
+            cancel,
+            &mut |line| {
+                let event = parse_output_line(line);
+                download_state.apply(&event);
+                match &event {
+                    DownloadEvent::Progress {
+                        percent,
+                        total,
+                        speed,
+                        eta,
+                    } => {
+                        update_shared("downloading", "download", "ダウンロード中", idle_deadline);
+                        let mut progress = make_event(
+                            "downloading",
+                            "download",
+                            Some("ダウンロード中".to_owned()),
+                            idle_deadline,
+                        );
+                        progress.percent = Some(*percent);
+                        progress.total.clone_from(total);
+                        progress.speed.clone_from(speed);
+                        progress.eta.clone_from(eta);
+                        last_activity.clone_from(&progress.activity);
+                        last_activity_at = Some(Instant::now());
+                        self.emit(callback, progress);
                     }
-                    let merging = matches!(event, DownloadEvent::Merging(_));
-                    let mut progress = make_event(
-                        if merging { "processing" } else { "downloading" },
-                        Some(
-                            if merging {
-                                "映像と音声を結合中"
-                            } else {
-                                "ダウンロード中"
-                            }
-                            .to_owned(),
-                        ),
-                    );
-                    progress.output_path = Some(path.to_string_lossy().into_owned());
-                    last_activity.clone_from(&progress.activity);
-                    last_activity_at = Some(Instant::now());
-                    self.emit(callback, progress);
-                }
-                DownloadEvent::Processing(line) => {
-                    let activity =
-                        summarize_activity_line(line).unwrap_or_else(|| "仕上げ中".to_owned());
-                    let progress = make_event("processing", Some(activity));
-                    last_activity.clone_from(&progress.activity);
-                    last_activity_at = Some(Instant::now());
-                    self.emit(callback, progress);
-                }
-                DownloadEvent::Error(message) => {
-                    error_message = Some(mask_sensitive_text(&sanitize_message(message)));
-                    let status = match state {
-                        DownloadState::Downloading { .. } => "downloading",
-                        DownloadState::Processing => "processing",
-                        _ => "fetching_info",
-                    };
-                    let progress =
-                        make_event(status, Some("取得先からエラーが出ています".to_owned()));
-                    self.emit(callback, progress);
-                }
-                DownloadEvent::Other(line) => {
-                    // 抽出中の行・警告・リトライ表示を捨てない。
-                    // 直近行の要約（URLや署名は伏せる）と経過を渡し、
-                    // 何を待っているかが画面で分かるようにする。
-                    let Some(activity) = summarize_activity_line(line) else {
-                        return;
-                    };
-                    let now = Instant::now();
-                    let same_recently = last_activity.as_deref() == Some(activity.as_str())
-                        && last_activity_at
-                            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(10));
-                    if same_recently {
-                        return;
+                    DownloadEvent::Destination(path) | DownloadEvent::Merging(path) => {
+                        if !outputs.contains(path) {
+                            outputs.push(path.clone());
+                        }
+                        let merging = matches!(event, DownloadEvent::Merging(_));
+                        let (status, stage, activity, deadline) = if merging {
+                            ("processing", "process", "映像と音声を結合中", None)
+                        } else {
+                            ("downloading", "download", "ダウンロード中", idle_deadline)
+                        };
+                        update_shared(status, stage, activity, deadline);
+                        let mut progress =
+                            make_event(status, stage, Some(activity.to_owned()), deadline);
+                        progress.output_path = Some(path.to_string_lossy().into_owned());
+                        last_activity.clone_from(&progress.activity);
+                        last_activity_at = Some(Instant::now());
+                        self.emit(callback, progress);
                     }
-                    let status = match state {
-                        DownloadState::Downloading { .. } => "downloading",
-                        DownloadState::Processing => "processing",
-                        _ => "fetching_info",
-                    };
-                    let progress = make_event(status, Some(activity));
-                    last_activity.clone_from(&progress.activity);
-                    last_activity_at = Some(now);
-                    self.emit(callback, progress);
+                    DownloadEvent::Processing(line) => {
+                        let activity =
+                            summarize_activity_line(line).unwrap_or_else(|| "仕上げ中".to_owned());
+                        update_shared("processing", "process", &activity, None);
+                        let progress = make_event("processing", "process", Some(activity), None);
+                        last_activity.clone_from(&progress.activity);
+                        last_activity_at = Some(Instant::now());
+                        self.emit(callback, progress);
+                    }
+                    DownloadEvent::Error(message) => {
+                        error_message = Some(mask_sensitive_text(&sanitize_message(message)));
+                        let status = match download_state {
+                            DownloadState::Downloading { .. } => "downloading",
+                            DownloadState::Processing => "processing",
+                            _ => "fetching_info",
+                        };
+                        let (stage, deadline) = match status {
+                            "downloading" => ("download", idle_deadline),
+                            "processing" => ("process", None),
+                            _ => ("info", Some(EXTRACTION_IDLE_TIMEOUT_SECONDS)),
+                        };
+                        update_shared(status, stage, "取得先からエラーが出ています", deadline);
+                        let progress = make_event(
+                            status,
+                            stage,
+                            Some("取得先からエラーが出ています".to_owned()),
+                            deadline,
+                        );
+                        self.emit(callback, progress);
+                    }
+                    DownloadEvent::Other(line) => {
+                        // 抽出中の行・警告・リトライ表示を捨てない。
+                        // 直近行の要約（URLや署名は伏せる）と経過を渡し、
+                        // 何を待っているかが画面で分かるようにする。
+                        let Some(activity) = summarize_activity_line(line) else {
+                            return;
+                        };
+                        let now = Instant::now();
+                        let same_recently = last_activity.as_deref() == Some(activity.as_str())
+                            && last_activity_at
+                                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(10));
+                        if same_recently {
+                            return;
+                        }
+                        let status = match download_state {
+                            DownloadState::Downloading { .. } => "downloading",
+                            DownloadState::Processing => "processing",
+                            _ => "fetching_info",
+                        };
+                        let (stage, deadline) = match status {
+                            "downloading" => ("download", idle_deadline),
+                            "processing" => ("process", None),
+                            _ => ("info", Some(EXTRACTION_IDLE_TIMEOUT_SECONDS)),
+                        };
+                        update_shared(status, stage, &activity, deadline);
+                        let progress = make_event(status, stage, Some(activity), deadline);
+                        last_activity.clone_from(&progress.activity);
+                        last_activity_at = Some(now);
+                        self.emit(callback, progress);
+                    }
                 }
-            }
-        });
+            },
+            &mut |line| {
+                // 抽出中の行（標準エラー側）を作業内容として届ける。
+                // ダウンロード開始後は進捗表示を優先し、ここでは出さない。
+                let status = shared_stage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .status
+                    .clone();
+                if status != "fetching_info" {
+                    return;
+                }
+                let Some(activity) = summarize_activity_line(line) else {
+                    return;
+                };
+                self.emit_stage(
+                    job_id,
+                    request,
+                    callback,
+                    shared_stage,
+                    "fetching_info",
+                    "info",
+                    &activity,
+                    Some(EXTRACTION_IDLE_TIMEOUT_SECONDS),
+                );
+                if request.external_downloader == ExternalDownloader::Suzumebin {
+                    let mut state = shared_stage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    "standard".clone_into(&mut state.downloader);
+                }
+            },
+        );
 
         let (status, message) = match result {
             Ok(result) => standard_outcome(result.end, error_message, &result.stderr_tail),
@@ -2005,11 +2550,15 @@ impl Engine {
         };
         let mut event = ProgressEvent::new(job_id, status_name);
         actual_downloader.as_str().clone_into(&mut event.downloader);
-        event.connections = match actual_downloader {
-            ExternalDownloader::Standard => None,
-            ExternalDownloader::Aria2c => Some(request.aria2c_connections),
-            ExternalDownloader::Suzumebin => Some(request.direct_connections),
-        };
+        event.connections = None;
+        event.stage = Some(
+            match status {
+                HistoryStatus::Completed => "completed",
+                HistoryStatus::Cancelled => "cancelled",
+                _ => "failed",
+            }
+            .to_owned(),
+        );
         event.paused = false;
         event.percent = (status == HistoryStatus::Completed).then_some(100.0);
         event.output_path = output.map(|path| path.to_string_lossy().into_owned());
@@ -2389,7 +2938,10 @@ fn standard_outcome(
         ),
         ProcessEnd::IdleTimedOut => (
             HistoryStatus::Failed,
-            Some("出力がない状態が続いたため、ダウンロードを止めました".to_owned()),
+            Some(
+                "出力がない状態が続いたため止めました。この曲は飛ばして次へ進みます（再試行できます）"
+                    .to_owned(),
+            ),
         ),
         ProcessEnd::OutputTooLarge => (
             HistoryStatus::Failed,
@@ -3029,6 +3581,8 @@ mod tests {
         let settings = AppSettings {
             downloader: ExternalDownloader::Suzumebin,
             direct_connections: 2,
+            // テストでは順序を決定的にするため1件ずつ進める。
+            max_concurrent_downloads: 1,
             output_dir: dir.join("out"),
             embed_metadata: false,
             ..AppSettings::default()
@@ -3247,6 +3801,8 @@ mod tests {
         let settings = AppSettings {
             downloader: ExternalDownloader::Suzumebin,
             direct_connections: 2,
+            // テストでは順序を決定的にするため1件ずつ進める。
+            max_concurrent_downloads: 1,
             output_dir: dir.join("out"),
             embed_metadata: false,
             download_timeout_seconds: 1,
@@ -3443,6 +3999,8 @@ mod tests {
         let settings = AppSettings {
             downloader: ExternalDownloader::Suzumebin,
             direct_connections: 2,
+            // テストでは順序を決定的にするため1件ずつ進める。
+            max_concurrent_downloads: 1,
             output_dir: dir.join("out"),
             ..AppSettings::default()
         };

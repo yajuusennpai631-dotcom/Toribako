@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// 現在の設定形式の版。
-pub const SETTINGS_SCHEMA_VERSION: u32 = 4;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 5;
 /// すずめ便で取得する1ファイルの既定の上限（バイト）。
 /// 異常に大きい全体サイズでディスクやメモリを圧迫しないための上限で、
 /// 設定 `max_download_bytes` で変えられる。
@@ -93,6 +93,10 @@ pub struct AppSettings {
     /// 起動時のアプリ更新確認（GitHub Releases）。既定は有効。
     /// 切ると自動確認はせず、画面からの手動確認だけになる。
     pub update_check_enabled: bool,
+    /// yt-dlp更新の取得先チャンネル（stable / nightly）。既定は安定版。
+    /// 自動確認はアプリ更新確認と同じスイッチで、12時間間隔で
+    /// 知らせるだけ。自動インストールはしない。
+    pub ytdlp_channel: String,
 }
 
 impl Default for AppSettings {
@@ -107,7 +111,7 @@ impl Default for AppSettings {
             subtitle_languages: Vec::new(),
             embed_metadata: false,
             embed_thumbnail: false,
-            max_concurrent_downloads: 1,
+            max_concurrent_downloads: 2,
             downloader: ExternalDownloader::Standard,
             aria2c_connections: 4,
             aria2c_min_split_size_mb: 1,
@@ -119,6 +123,7 @@ impl Default for AppSettings {
             download_idle_timeout_seconds: DEFAULT_DOWNLOAD_IDLE_TIMEOUT_SECONDS,
             theme: "system".to_owned(),
             update_check_enabled: true,
+            ytdlp_channel: "stable".to_owned(),
         }
     }
 }
@@ -164,7 +169,22 @@ impl AppSettings {
                 "進みがないときに止めるまでの時間を、無制限から{DEFAULT_DOWNLOAD_IDLE_TIMEOUT_SECONDS}秒へ移行しました（設定で戻せます）"
             ));
         }
+        // 旧既定では同時実行数が1で、プレイリストの抽出と保存が
+        // 同じ枠を占有し、1件の抽出待ちで全体が止まって見えた。
+        // 旧既定と明示指定を区別できないため、1の場合だけ一度
+        // 2へ移行する（抽出と保存を並行できる）。設定で1へ戻せる。
+        if self.version < 5 && self.max_concurrent_downloads == 1 {
+            self.max_concurrent_downloads = 2;
+            warnings.push(
+                "同時ダウンロード数を旧既定の1から2へ移行しました（抽出と保存を並行するため。設定で戻せます）"
+                    .to_owned(),
+            );
+        }
         self.version = SETTINGS_SCHEMA_VERSION;
+        if !matches!(self.ytdlp_channel.as_str(), "stable" | "nightly") {
+            warnings.push("yt-dlpの取得先指定が正しくなかったため、安定版に戻しました".to_owned());
+            "stable".clone_into(&mut self.ytdlp_channel);
+        }
         if !matches!(self.theme.as_str(), "system" | "dark" | "light") {
             warnings
                 .push("テーマ指定が正しくなかったため、端末に合わせる表示に戻しました".to_owned());
@@ -280,6 +300,7 @@ impl AppSettings {
             quality: self.max_height.map_or(Quality::Best, Quality::MaxHeight),
             playlist: self.playlist,
             playlist_items: None,
+            playlist_item: false,
             embed_subtitles: self.embed_subtitles,
             subtitle_languages: self.subtitle_languages.clone(),
             embed_metadata: self.embed_metadata,
@@ -412,7 +433,7 @@ mod tests {
         assert_eq!(settings.max_height, None);
         // 既定では埋め込まない（すずめ便が既定で効くようにするため）。
         assert!(!settings.embed_metadata);
-        assert_eq!(settings.max_concurrent_downloads, 1);
+        assert_eq!(settings.max_concurrent_downloads, 2);
         assert_eq!(settings.info_timeout_seconds, 120);
         // 無出力タイムアウトの既定は有限。全体は長い動画のため無制限。
         assert_eq!(
@@ -655,5 +676,30 @@ mod tests {
         let text = serde_json::to_string(&AppSettings::default()).expect("serialize");
         assert!(text.contains(r#""default_kind":"video""#), "{text}");
         assert!(text.contains(r#""downloader":"standard""#), "{text}");
+    }
+
+    #[test]
+    fn old_single_concurrency_migrates_to_two() {
+        let load = parse_settings(r#"{"version": 4, "max_concurrent_downloads": 1}"#);
+        assert_eq!(load.settings.max_concurrent_downloads, 2);
+        assert!(load
+            .warnings
+            .iter()
+            .any(|w| w.contains("同時ダウンロード数")));
+        // 移行後の版では、利用者が選んだ1をそのまま守る。
+        let load = parse_settings(r#"{"version": 5, "max_concurrent_downloads": 1}"#);
+        assert_eq!(load.settings.max_concurrent_downloads, 1);
+        // 旧版でも2以上は利用者の指定として守る。
+        let load = parse_settings(r#"{"version": 4, "max_concurrent_downloads": 3}"#);
+        assert_eq!(load.settings.max_concurrent_downloads, 3);
+    }
+
+    #[test]
+    fn ytdlp_channel_is_validated() {
+        assert_eq!(AppSettings::default().ytdlp_channel, "stable");
+        let load = parse_settings(r#"{"ytdlp_channel": "nightly"}"#);
+        assert_eq!(load.settings.ytdlp_channel, "nightly");
+        let load = parse_settings(r#"{"ytdlp_channel": "beta"}"#);
+        assert_eq!(load.settings.ytdlp_channel, "stable");
     }
 }

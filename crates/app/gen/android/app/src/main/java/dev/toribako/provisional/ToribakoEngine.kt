@@ -27,7 +27,9 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipFile
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,6 +60,8 @@ object ToribakoEngine {
 
     private class Job {
         val lines = ArrayDeque<String>()
+        // 抽出中の作業行。情報JSONとは分けてRust側へ渡す。
+        val activityLines = ArrayDeque<String>()
         @Volatile var done = false
         @Volatile var exitCode = -1
         @Volatile var error: String? = null
@@ -89,6 +93,12 @@ object ToribakoEngine {
                 // Sealと同じくApplication起動直後から裏で初期化する。
                 // 順番はYoutubeDL、FFmpeg、Aria2c。
                 YoutubeDL.getInstance().init(context.applicationContext)
+                // 同梱版が新しくなっていたら入れ替え、版記録を実ファイルへ合わせる。
+                try {
+                    reconcileYtDlp(context.applicationContext)
+                } catch (e: Throwable) {
+                    // 照合に失敗しても通常のダウンロードは続けられる。
+                }
                 stage = "FFmpeg"
                 FFmpeg.getInstance().init(context.applicationContext)
                 stage = "Aria2c"
@@ -104,12 +114,19 @@ object ToribakoEngine {
         }
     }
 
-    /** 同梱yt-dlpの版。初期化前でも分かる範囲で返す。 */
+    /**
+     * 現在使っているyt-dlpの版。実ファイルのversion.pyを優先し、
+     * 初回で版記録が空でも同梱版を返す。
+     */
     @JvmStatic
     fun version(): String {
         val context = appContext ?: return ""
         return try {
-            YoutubeDL.getInstance().versionName(context) ?: ""
+            val current = File(ytDlpDir(context), "yt-dlp")
+            readVersionPy(current)
+                ?: YoutubeDL.getInstance().versionName(context)?.takeIf { it.isNotEmpty() }
+                ?: bundledYtDlpVersion(context)
+                ?: ""
         } catch (e: Throwable) {
             ""
         }
@@ -151,8 +168,14 @@ object ToribakoEngine {
                 DownloadService.start(context, processId)
                 try {
                     val response = YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
-                        if (!isInfoRequest && !line.isNullOrBlank()) {
-                            enqueue(job, line)
+                        if (!line.isNullOrBlank()) {
+                            if (!isInfoRequest) {
+                                enqueue(job, line)
+                            } else if (!line.trimStart().startsWith("{")) {
+                                // 情報取得中の抽出行は、JSONとは分けて届ける。
+                                // 巨大なJSON行はここへ入れない（二重配送防止）。
+                                enqueueActivity(job, line)
+                            }
                         }
                         if (progress >= 0f) {
                             DownloadService.updateProgress(context, processId, progress.toInt())
@@ -206,10 +229,17 @@ object ToribakoEngine {
                 lines.put(job.lines.removeFirst())
             }
         }
+        val activityLines = JSONArray()
+        synchronized(job.activityLines) {
+            while (job.activityLines.isNotEmpty()) {
+                activityLines.put(job.activityLines.removeFirst())
+            }
+        }
         val result = JSONObject()
             .put("done", job.done)
             .put("exitCode", job.exitCode)
             .put("lines", lines)
+            .put("activityLines", activityLines)
             .put("stage", job.stage)
             .put("cancelled", job.cancelled)
             .put("infoTooLarge", job.infoTooLarge)
@@ -394,6 +424,16 @@ object ToribakoEngine {
         line.contains("Destination:") || line.contains("Merging formats into") ||
             line.contains("has already been downloaded") || line.startsWith("ERROR:")
 
+    private fun enqueueActivity(job: Job, line: String) {
+        val trimmed = if (line.length > MAX_LINE_CHARS) line.take(MAX_LINE_CHARS) else line
+        synchronized(job.activityLines) {
+            if (job.activityLines.size >= MAX_QUEUED_LINES) {
+                job.activityLines.removeFirst()
+            }
+            job.activityLines.addLast(trimmed)
+        }
+    }
+
     private fun enqueue(job: Job, line: String) {
         // 進捗行だけ上限で切り捨てる。情報JSONはこの経路を通らない。
         val trimmed = if (line.length > MAX_LINE_CHARS) line.take(MAX_LINE_CHARS) else line
@@ -430,6 +470,367 @@ object ToribakoEngine {
             // --external-downloader-args の "aria2c:" 接頭辞はそのまま残す。
         }
         return result
+    }
+
+    // -------------------------------------------------------------------
+    // yt-dlp検証付き更新の入れ替え側。
+    // 取得と署名・チェックサム検証はRust側が済ませ、ここは
+    // 同じフォルダ内でのrename、1世代保持、動作確認、復旧だけを持つ。
+    // youtubedl-androidの検証なし更新（updateYoutubeDL）は使わない。
+    // -------------------------------------------------------------------
+
+    private val ytDlpLock = Any()
+
+    @Volatile
+    private var cachedBundledVersion: String? = null
+
+    private fun ytDlpDir(context: Context): File =
+        File(context.noBackupFilesDir, "youtubedl-android/yt-dlp").apply { mkdirs() }
+
+    private fun ytDlpPrefs(context: Context) =
+        context.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE)
+
+    /** zipimportファイル内の yt_dlp/version.py から版を読む。 */
+    private fun readVersionPy(file: File): String? {
+        if (!file.isFile) return null
+        return try {
+            ZipFile(file).use { zip ->
+                val entry = zip.getEntry("yt_dlp/version.py") ?: return null
+                val text = zip.getInputStream(entry).use { input ->
+                    String(input.readBytes().take(8192).toByteArray(), Charsets.UTF_8)
+                }
+                Regex("""__version__\s*=\s*'([^']+)'""").find(text)?.groupValues?.get(1)
+            }
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    private fun extractBundledYtDlp(context: Context, dest: File) {
+        context.resources.openRawResource(com.yausername.youtubedl_android.R.raw.ytdlp)
+            .use { input ->
+                FileOutputStream(dest).use { output ->
+                    input.copyTo(output)
+                    output.fd.sync()
+                }
+            }
+    }
+
+    /** アプリ同梱yt-dlpの版（rawリソースのversion.py）。 */
+    private fun bundledYtDlpVersion(context: Context): String? {
+        cachedBundledVersion?.let { return it }
+        val temp = File(context.cacheDir, "toribako-bundled-ytdlp-check")
+        val version = try {
+            extractBundledYtDlp(context, temp)
+            readVersionPy(temp)
+        } catch (e: Throwable) {
+            null
+        } finally {
+            temp.delete()
+        }
+        cachedBundledVersion = version
+        return version
+    }
+
+    private fun compareYtDlpVersions(left: String, right: String): Int {
+        val leftParts = left.split(".").map { it.toLongOrNull() ?: 0L }
+        val rightParts = right.split(".").map { it.toLongOrNull() ?: 0L }
+        for (index in 0 until maxOf(leftParts.size, rightParts.size)) {
+            val diff = (leftParts.getOrElse(index) { 0L })
+                .compareTo(rightParts.getOrElse(index) { 0L })
+            if (diff != 0) return diff
+        }
+        return 0
+    }
+
+    private fun writeYtDlpPrefs(
+        context: Context,
+        version: String,
+        name: String,
+        source: String,
+        previousVersion: String?
+    ) {
+        ytDlpPrefs(context).edit()
+            .putString("dlpVersion", version)
+            .putString("dlpVersionName", name)
+            .putString("toribakoSource", source)
+            .putString("toribakoPrevVersion", previousVersion ?: "")
+            .apply()
+    }
+
+    /**
+     * 入れ替え後の動作確認。通信なしで `--version` だけを30秒以内に実行する。
+     * 安全固定引数は外さない。
+     */
+    private fun verifyYtDlpVersion(expected: String): Boolean {
+        val processId = "toribako-ytdlp-verify-${System.nanoTime()}"
+        var output: String? = null
+        val worker = thread(name = "toribako-ytdlp-verify") {
+            try {
+                val request = YoutubeDLRequest(emptyList())
+                request.addCommands(
+                    listOf(
+                        "--ignore-config",
+                        "--no-plugin-dirs",
+                        "--no-remote-components",
+                        "--version"
+                    )
+                )
+                val response = YoutubeDL.getInstance().execute(request, processId)
+                output = response.out?.trim()
+            } catch (e: Throwable) {
+                output = null
+            }
+        }
+        worker.join(30_000)
+        if (worker.isAlive) {
+            try {
+                YoutubeDL.getInstance().destroyProcessById(processId)
+            } catch (e: Throwable) {
+                // 止められなくても、確認失敗として扱う。
+            }
+            worker.join(5_000)
+            return false
+        }
+        val actual = output ?: return false
+        return actual == expected || actual.startsWith(expected)
+    }
+
+    /**
+     * 検証済みファイルを現在のyt-dlpへ入れ替える。
+     * 現行は yt-dlp.prev へ1世代保持し、動作確認に失敗したら戻す。
+     * 成功なら空文字、失敗なら "ERROR:..."。
+     */
+    private fun swapInYtDlp(
+        context: Context,
+        source: File,
+        version: String,
+        name: String,
+        sourceLabel: String
+    ): String {
+        synchronized(ytDlpLock) {
+            val sourceVersion = readVersionPy(source)
+                ?: return "ERROR:取得したyt-dlpの版を読めませんでした"
+            if (sourceVersion != version) {
+                return "ERROR:取得したyt-dlpの版が一致しないため、更新を止めました"
+            }
+            val dir = ytDlpDir(context)
+            val current = File(dir, "yt-dlp")
+            val previous = File(dir, "yt-dlp.prev")
+            val incoming = File(dir, "yt-dlp.new")
+            val previousVersion = readVersionPy(current)
+            try {
+                source.inputStream().use { input ->
+                    FileOutputStream(incoming).use { output ->
+                        input.copyTo(output)
+                        output.fd.sync()
+                    }
+                }
+                if (current.exists()) {
+                    previous.delete()
+                    if (!current.renameTo(previous)) {
+                        current.inputStream().use { input ->
+                            FileOutputStream(previous).use { output -> input.copyTo(output) }
+                        }
+                        current.delete()
+                    }
+                }
+                if (!incoming.renameTo(current)) {
+                    incoming.inputStream().use { input ->
+                        FileOutputStream(current).use { output ->
+                            input.copyTo(output)
+                            output.fd.sync()
+                        }
+                    }
+                    incoming.delete()
+                }
+            } catch (e: Throwable) {
+                incoming.delete()
+                return "ERROR:yt-dlpの入れ替えに失敗しました"
+            }
+            writeYtDlpPrefs(context, version, name, sourceLabel, previousVersion)
+            if (!verifyYtDlpVersion(version)) {
+                // 動作確認に失敗したら、前の版へ戻す。
+                current.delete()
+                if (previous.exists()) {
+                    if (!previous.renameTo(current)) {
+                        previous.inputStream().use { input ->
+                            FileOutputStream(current).use { output -> input.copyTo(output) }
+                        }
+                        previous.delete()
+                    }
+                }
+                val restored = previousVersion ?: bundledYtDlpVersion(context) ?: version
+                writeYtDlpPrefs(
+                    context,
+                    restored,
+                    "yt-dlp $restored",
+                    if (restored == bundledYtDlpVersion(context)) "bundled" else "previous",
+                    null
+                )
+                return "ERROR:入れ替え後の動作確認に失敗したため、前の版へ戻しました"
+            }
+            return ""
+        }
+    }
+
+    /**
+     * 起動時の照合。アプリ更新で同梱版が新しくなっていたら入れ替え、
+     * 版記録（prefs）を実ファイルへ合わせる。利用者が意図して
+     * 前の版へ戻した場合（同梱版が変わっていない）は上書きしない。
+     */
+    private fun reconcileYtDlp(context: Context) {
+        val dir = ytDlpDir(context)
+        val current = File(dir, "yt-dlp")
+        if (!current.exists()) return
+        var actual = readVersionPy(current) ?: return
+        val bundled = bundledYtDlpVersion(context) ?: return
+        val prefs = ytDlpPrefs(context)
+        val lastBundled = prefs.getString("toribakoBundledVersion", "") ?: ""
+        if (lastBundled != bundled && compareYtDlpVersions(bundled, actual) > 0) {
+            val temp = File(context.cacheDir, "toribako-bundled-ytdlp")
+            try {
+                extractBundledYtDlp(context, temp)
+                if (swapInYtDlp(context, temp, bundled, "yt-dlp $bundled", "bundled").isEmpty()) {
+                    actual = bundled
+                }
+            } finally {
+                temp.delete()
+            }
+        }
+        val source = prefs.getString("toribakoSource", "")?.takeIf { it.isNotEmpty() }
+            ?: if (actual == bundled) "bundled" else "updated"
+        prefs.edit()
+            .putString("dlpVersion", actual)
+            .putString("dlpVersionName", "yt-dlp $actual")
+            .putString("toribakoSource", source)
+            .putString("toribakoBundledVersion", bundled)
+            .apply()
+    }
+
+    /** yt-dlp入れ替えまわりの状態をJSONで返す。 */
+    @JvmStatic
+    fun ytDlpInfo(): String {
+        val context = appContext
+            ?: return JSONObject().put("error", "エンジンが初期化されていません").toString()
+        val dir = ytDlpDir(context)
+        val current = File(dir, "yt-dlp")
+        val previous = File(dir, "yt-dlp.prev")
+        val bundled = bundledYtDlpVersion(context)
+        val currentVersion = readVersionPy(current)
+            ?: ytDlpPrefs(context).getString("dlpVersionName", "")
+                ?.removePrefix("yt-dlp ")?.takeIf { it.isNotEmpty() }
+            ?: bundled
+        val previousVersion = readVersionPy(previous)
+        val storedSource = ytDlpPrefs(context).getString("toribakoSource", "")
+        val source = when {
+            currentVersion != null && currentVersion == bundled -> "bundled"
+            !storedSource.isNullOrEmpty() -> storedSource
+            currentVersion != null && bundled != null &&
+                compareYtDlpVersions(currentVersion, bundled) > 0 -> "updated"
+            else -> "unknown"
+        }
+        return JSONObject()
+            .put("currentVersion", currentVersion ?: "")
+            .put("source", source)
+            .put("bundledVersion", bundled ?: "")
+            .put("previousVersion", previousVersion ?: "")
+            .put("hasPrevious", previous.exists() && previousVersion != null)
+            .toString()
+    }
+
+    /** Rust側で検証済みのyt-dlpファイルを入れ替える。 */
+    @JvmStatic
+    fun ytDlpInstall(path: String, version: String, name: String): String {
+        val context = appContext ?: return "ERROR:エンジンが初期化されていません"
+        if (!initLatch.await(60, TimeUnit.SECONDS)) {
+            return "ERROR:エンジンの初期化が終わっていません"
+        }
+        initError?.let { return "ERROR:$it" }
+        val file = File(path)
+        if (!file.isFile) return "ERROR:取得したyt-dlpが見つかりません"
+        return swapInYtDlp(context, file, version, name, "updated")
+    }
+
+    /** yt-dlpを1世代前の版へ戻す。動作確認に失敗したら元へ戻す。 */
+    @JvmStatic
+    fun ytDlpRollback(): String {
+        val context = appContext ?: return "ERROR:エンジンが初期化されていません"
+        if (!initLatch.await(60, TimeUnit.SECONDS)) {
+            return "ERROR:エンジンの初期化が終わっていません"
+        }
+        initError?.let { return "ERROR:$it" }
+        synchronized(ytDlpLock) {
+            val dir = ytDlpDir(context)
+            val current = File(dir, "yt-dlp")
+            val previous = File(dir, "yt-dlp.prev")
+            val previousVersion = readVersionPy(previous)
+                ?: return "ERROR:戻せる前の版がありません"
+            val currentVersion = readVersionPy(current)
+            val swap = File(dir, "yt-dlp.swap")
+            try {
+                swap.delete()
+                if (current.exists() && !current.renameTo(swap)) {
+                    return "ERROR:yt-dlpを戻す準備に失敗しました"
+                }
+                if (!previous.renameTo(current)) {
+                    swap.renameTo(current)
+                    return "ERROR:yt-dlpを戻せませんでした"
+                }
+                if (swap.exists()) {
+                    swap.renameTo(previous)
+                }
+            } catch (e: Throwable) {
+                return "ERROR:yt-dlpを戻せませんでした"
+            }
+            writeYtDlpPrefs(
+                context,
+                previousVersion,
+                "yt-dlp $previousVersion",
+                "previous",
+                currentVersion
+            )
+            if (!verifyYtDlpVersion(previousVersion)) {
+                // 元の版へ戻し直す。
+                val failed = File(dir, "yt-dlp.failed")
+                failed.delete()
+                current.renameTo(failed)
+                previous.renameTo(current)
+                failed.renameTo(previous)
+                if (currentVersion != null) {
+                    writeYtDlpPrefs(
+                        context,
+                        currentVersion,
+                        "yt-dlp $currentVersion",
+                        "updated",
+                        previousVersion
+                    )
+                }
+                return "ERROR:前の版の動作確認に失敗したため、元の版へ戻しました"
+            }
+            return ""
+        }
+    }
+
+    /** yt-dlpをアプリ同梱版へ戻す。 */
+    @JvmStatic
+    fun ytDlpRestoreBundled(): String {
+        val context = appContext ?: return "ERROR:エンジンが初期化されていません"
+        if (!initLatch.await(60, TimeUnit.SECONDS)) {
+            return "ERROR:エンジンの初期化が終わっていません"
+        }
+        initError?.let { return "ERROR:$it" }
+        val bundled = bundledYtDlpVersion(context)
+            ?: return "ERROR:同梱yt-dlpの版を読めませんでした"
+        val temp = File(context.cacheDir, "toribako-bundled-ytdlp")
+        return try {
+            extractBundledYtDlp(context, temp)
+            swapInYtDlp(context, temp, bundled, "yt-dlp $bundled", "bundled")
+        } catch (e: Throwable) {
+            "ERROR:同梱版へ戻せませんでした"
+        } finally {
+            temp.delete()
+        }
     }
 
     /** 例外文から制御文字を取り除き、長さを制限する。URL等は含めない前提の保険。 */

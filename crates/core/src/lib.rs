@@ -15,6 +15,7 @@ pub mod queue;
 pub mod settings;
 pub mod suzumebin;
 pub mod update;
+pub mod ytdlp_update;
 
 pub use history::{
     append_history_entry, decode_history_entry, encode_history_entry, format_unix_seconds_utc,
@@ -22,7 +23,8 @@ pub use history::{
     HISTORY_SCHEMA_VERSION, MAX_HISTORY_ENTRIES, MAX_HISTORY_LINE_BYTES,
 };
 pub use info::{
-    format_duration, parse_media_info, MediaFormat, MediaInfo, PlaylistEntry, PlaylistThumbnail,
+    duplicate_playlist_positions, format_duration, parse_media_info, playlist_entry_key,
+    preserve_playlist_selection, MediaFormat, MediaInfo, PlaylistEntry, PlaylistThumbnail,
     MAX_FORMATS, MAX_MEDIA_INFO_BYTES, MAX_PLAYLIST_ENTRIES,
 };
 pub use jobs::{
@@ -45,6 +47,14 @@ pub use update::{
     is_allowed_update_asset_url, is_allowed_update_url, is_newer_version, parse_release_json,
     parse_version, ReleaseInfo, UpdateAsset, MAX_UPDATE_APK_BYTES, UPDATE_ALLOWED_HOSTS,
     UPDATE_API_URL, UPDATE_ASSET_HOSTS, UPDATE_REPOSITORY,
+};
+pub use ytdlp_update::{
+    is_allowed_ytdlp_asset_url, parse_sha256sums, parse_ytdlp_release_json,
+    verify_sums_against_digest, verify_ytdlp_sums_signature,
+    ytdlp_signature_verification_available, ytdlp_update_available, YtDlpAsset, YtDlpChannel,
+    YtDlpRelease, YtDlpUpdateState, BUNDLED_YT_DLP_VERSION, MAX_YT_DLP_ASSET_BYTES,
+    MAX_YT_DLP_SIGNATURE_BYTES, MAX_YT_DLP_SUMS_BYTES, YT_DLP_CHECK_INTERVAL_SECONDS,
+    YT_DLP_PUBLIC_KEY, YT_DLP_SIGNING_KEY_FINGERPRINT,
 };
 
 use serde::{Deserialize, Serialize};
@@ -145,6 +155,10 @@ pub struct DownloadRequest {
     /// プレイリストのうち保存する項目番号（1始まり）。Noneなら全件。
     /// 項目ごとに別ジョブへ展開できない場合の予備経路で使う。
     pub playlist_items: Option<Vec<usize>>,
+    /// プレイリスト項目から展開された1件かどうか。
+    /// すずめ便ではページ探索を飛ばし、情報取得へ直行するために使う
+    /// （項目URLは動画ページであり、HTML探索は無駄で停滞の原因になる）。
+    pub playlist_item: bool,
     pub embed_subtitles: bool,
     pub subtitle_languages: Vec<String>,
     pub embed_metadata: bool,
@@ -170,6 +184,7 @@ impl DownloadRequest {
             quality: Quality::Best,
             playlist: false,
             playlist_items: None,
+            playlist_item: false,
             embed_subtitles: false,
             subtitle_languages: Vec::new(),
             // 既定では埋め込まない。すずめ便が既定で効くようにするため
