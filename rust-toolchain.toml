@@ -1,0 +1,7 @@
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+# Android版と画面（wasm）のターゲットも、版と一緒に固定する。
+# ワークフローはこのファイルから入れるため、版とターゲットがずれない。
+targets = ["aarch64-linux-android", "wasm32-unknown-unknown"]
+profile = "minimal"
