@@ -44,9 +44,10 @@ pub use suzumebin::{
     MediaCandidate, SelectedDirectFormat, SuzumebinFallback, DIRECT_MEDIA_EXTENSIONS,
 };
 pub use update::{
-    is_allowed_update_asset_url, is_allowed_update_url, is_newer_version, parse_release_json,
-    parse_version, ReleaseInfo, UpdateAsset, MAX_UPDATE_APK_BYTES, UPDATE_ALLOWED_HOSTS,
-    UPDATE_API_URL, UPDATE_ASSET_HOSTS, UPDATE_REPOSITORY,
+    format_install_update_error, is_allowed_update_asset_url, is_allowed_update_url,
+    is_newer_version, parse_release_json, parse_version, ReleaseInfo, UpdateAsset,
+    MAX_UPDATE_APK_BYTES, UPDATE_ALLOWED_HOSTS, UPDATE_API_URL, UPDATE_ASSET_HOSTS,
+    UPDATE_REPOSITORY,
 };
 pub use ytdlp_update::{
     is_allowed_ytdlp_asset_url, parse_sha256sums, parse_ytdlp_release_json,

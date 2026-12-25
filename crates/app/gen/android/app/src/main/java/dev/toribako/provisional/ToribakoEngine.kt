@@ -304,9 +304,17 @@ object ToribakoEngine {
      */
     @JvmStatic
     fun installApk(path: String): String {
-        val context = appContext ?: return "ERROR:エンジンが初期化されていません"
-        val file = File(path)
-        if (!file.isFile) return "ERROR:更新ファイルが見つかりません"
+        val context = appContext ?: return "ERROR:PATH:エンジンが初期化されていません"
+        val source = File(path)
+        if (!source.isFile) return "ERROR:NOT_FOUND:更新ファイルが見つかりません"
+        // Rust側の更新保存先はTauriのapp_data_dir配下で、FileProviderの
+        // files-path（filesDir）外になる場合がある。既存ファイルも含め、
+        // インストール直前にfilesDir/updatesへコピーしてURI化できる場所へ寄せる。
+        val file = try {
+            prepareInstallFile(context, source)
+        } catch (e: Throwable) {
+            return "ERROR:PATH:更新ファイルをインストール用の場所へ準備できませんでした"
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {
@@ -316,9 +324,9 @@ object ToribakoEngine {
                     AndroidUri.parse("package:" + context.packageName)
                 ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(intent)
-                "ERROR:インストールの許可が必要です。開いた設定画面でToribakoに許可してから、もう一度更新を押してください"
+                "ERROR:PERMISSION:インストールの許可が必要です。開いた設定画面でToribakoに許可してから、もう一度更新を押してください"
             } catch (e: Throwable) {
-                "ERROR:インストールの許可が必要です。端末の設定でToribakoに「不明なアプリのインストール」を許可してください"
+                "ERROR:PERMISSION:インストールの許可が必要です。端末の設定でToribakoに「不明なアプリのインストール」を許可してください"
             }
         }
         return try {
@@ -334,9 +342,50 @@ object ToribakoEngine {
             }
             context.startActivity(intent)
             "インストール画面を開きました。署名が今のアプリと違う場合はインストールできません"
+        } catch (e: IllegalArgumentException) {
+            // FileProviderのpaths外など、保存場所の設定問題。権限不足と区別する。
+            "ERROR:PATH:更新ファイルの保存場所をインストール画面へ渡せませんでした"
         } catch (e: Throwable) {
-            "ERROR:${sanitize(e.message) ?: "インストール画面を開けませんでした"}"
+            "ERROR:OTHER:インストール画面を開けませんでした"
         }
+    }
+
+    private fun prepareInstallFile(context: Context, source: File): File {
+        val canonicalSource = source.canonicalFile
+        val roots = listOfNotNull(
+            context.filesDir,
+            context.cacheDir,
+            context.getExternalFilesDir(null)
+        ).map { it.canonicalFile }
+        if (roots.any { root -> canonicalSource.path.startsWith(root.path + File.separator) }) {
+            return canonicalSource
+        }
+        val dir = File(context.filesDir, "updates")
+        if (!dir.isDirectory && !dir.mkdirs()) {
+            throw IllegalStateException("updates directory unavailable")
+        }
+        val target = File(dir, canonicalSource.name)
+        if (target.canonicalFile == canonicalSource) return target
+        val temp = File(dir, canonicalSource.name + ".installing")
+        if (temp.exists() && !temp.delete()) {
+            throw IllegalStateException("temporary update file unavailable")
+        }
+        canonicalSource.inputStream().use { input ->
+            FileOutputStream(temp).use { output -> input.copyTo(output) }
+        }
+        if (temp.length() != canonicalSource.length()) {
+            temp.delete()
+            throw IllegalStateException("copied update file size mismatch")
+        }
+        if (target.exists() && !target.delete()) {
+            temp.delete()
+            throw IllegalStateException("existing update file unavailable")
+        }
+        if (!temp.renameTo(target)) {
+            temp.delete()
+            throw IllegalStateException("update file move failed")
+        }
+        return target
     }
 
     /**

@@ -34,6 +34,25 @@ pub const UPDATE_ASSET_HOSTS: [&str; 3] = [
 /// 現在のAPKは約65MBで、異常に大きい資産は取得前に止める。
 pub const MAX_UPDATE_APK_BYTES: u64 = 512 * 1024 * 1024;
 
+/// インストール画面を開けなかった理由を、画面向けの文へ直す。
+///
+/// Android側は `PERMISSION:` / `PATH:` / `NOT_FOUND:` / `OTHER:` の
+/// 接頭辞で理由を返す。英語の生エラーや保存先パスは画面へ出さず、
+/// 権限不足と保存場所の設定問題を区別する。
+#[must_use]
+pub fn format_install_update_error(message: &str) -> String {
+    if let Some(detail) = message.strip_prefix("PERMISSION:") {
+        return format!("インストール画面を開けませんでした。{}", detail.trim());
+    }
+    if message.starts_with("PATH:") {
+        return "インストール画面を開けませんでした。更新ファイルの保存場所に問題があります。もう一度更新をダウンロードしてから試してください。".to_owned();
+    }
+    if message.starts_with("NOT_FOUND:") {
+        return "更新ファイルが見つかりません。もう一度更新をダウンロードしてください。".to_owned();
+    }
+    "インストール画面を開けませんでした。もう一度試してください。".to_owned()
+}
+
 /// URLが更新取得の許可ドメイン（httpsのみ）かどうか。
 #[must_use]
 pub fn is_allowed_update_url(url: &str) -> bool {
@@ -379,6 +398,25 @@ pub fn parse_release_json(json: &str) -> Result<ReleaseInfo, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_error_distinguishes_permission_and_path_without_raw_detail() {
+        let permission = format_install_update_error(
+            "PERMISSION:インストールの許可が必要です。設定で許可してください",
+        );
+        assert!(permission.contains("許可が必要です"));
+        let path = format_install_update_error(
+            "PATH:Failed to find configured root that contains /data/user/0/example/updates/app.apk",
+        );
+        assert!(path.contains("保存場所に問題"));
+        assert!(!path.contains("Failed to find"));
+        assert!(!path.contains("/data/user"));
+        assert!(!path.contains("不明なアプリ"));
+        let missing = format_install_update_error("NOT_FOUND:missing");
+        assert!(missing.contains("見つかりません"));
+        let other = format_install_update_error("OTHER:ActivityNotFoundException");
+        assert!(!other.contains("ActivityNotFound"));
+    }
 
     #[test]
     fn version_comparison() {

@@ -4006,7 +4006,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seal-rust-app"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "seal-rust-core",
  "seal-rust-engine",
@@ -4018,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "seal-rust-cli"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "libc",
  "seal-rust-core",
@@ -4026,7 +4026,7 @@ dependencies = [
 
 [[package]]
 name = "seal-rust-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "pgp",
  "serde",
@@ -4038,7 +4038,7 @@ dependencies = [
 
 [[package]]
 name = "seal-rust-engine"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "jni",
  "libc",
@@ -4050,7 +4050,7 @@ dependencies = [
 
 [[package]]
 name = "seal-rust-ui"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "gloo-timers",
  "js-sys",

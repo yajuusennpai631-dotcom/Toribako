@@ -21,9 +21,10 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use seal_rust_core::{
     build_download_args, duplicate_playlist_positions, extract_first_url, format_duration,
-    format_unix_seconds_utc, parse_media_info, preserve_playlist_selection, validate_url,
-    DownloadHistoryEntry, DownloadKind, DownloadRequest, HistoryStatus, JobEventInput, JobRow,
-    JobRowSeed, JobRowStatus, JobRows, MediaFormat, MediaInfo, Quality, StallPanel,
+    format_install_update_error, format_unix_seconds_utc, parse_media_info,
+    preserve_playlist_selection, validate_url, DownloadHistoryEntry, DownloadKind, DownloadRequest,
+    HistoryStatus, JobEventInput, JobRow, JobRowSeed, JobRowStatus, JobRows, MediaFormat,
+    MediaInfo, Quality, StallPanel,
 };
 use std::path::PathBuf;
 
@@ -1210,9 +1211,7 @@ fn App() -> impl IntoView {
                 )
                 .await
                 {
-                    update_message.set(Some(format!(
-                        "インストール画面を開けませんでした。設定でToribakoに「不明なアプリのインストール」を許可してから、もう一度試してください。（{message}）"
-                    )));
+                    update_message.set(Some(format_install_update_error(&message)));
                 }
             });
             return;
