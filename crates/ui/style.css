@@ -1,0 +1,1458 @@
+/* Toribakoの見た目。構成はSealの実機画面（要素の少なさ、広い余白、
+   上部の小さなアイコン操作、右下のボタン）を参考にしたが、色・文面・
+   アイコンの形はToribakoのもの。詳細はDESIGN.md。
+   既定は暗い表示。藍を土台に、朱と金はごく小さな差し色だけ。 */
+:root {
+  color-scheme: dark;
+  --bg: #0d1117;
+  --surface: #151c28;
+  --surface-raised: #1b2434;
+  --text: #eef2f8;
+  --muted: #9aa7ba;
+  --border: #263144;
+  --primary: #33527f;
+  --primary-hover: #3d639f;
+  --primary-text: #a9c2e4;
+  --primary-soft: #1d2c44;
+  --on-primary: #ffffff;
+  --accent: #d96a55;
+  --gold: #c9a86a;
+  --danger: #f0a49c;
+  --danger-soft: #38211f;
+  --shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  --motion-enter: 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 明るい表示。端末設定に合わせる場合はこちらが効き、
+   設定で「暗い」を選ぶとdata-theme="dark"で上の既定へ戻る。 */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg: #f4f6f9;
+    --surface: #ffffff;
+    --surface-raised: #ffffff;
+    --text: #182233;
+    --muted: #556175;
+    --border: #d8dfea;
+    --primary: #2c4a7c;
+    --primary-hover: #213a63;
+    --primary-text: #2c4a7c;
+    --primary-soft: #e4eaf3;
+    --on-primary: #ffffff;
+    --accent: #b23a2a;
+    --gold: #7d6428;
+    --danger: #b3261e;
+    --danger-soft: #fbe9e7;
+    --shadow: 0 8px 24px rgb(24 34 51 / 14%);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --text: #182233;
+  --muted: #556175;
+  --border: #d8dfea;
+  --primary: #2c4a7c;
+  --primary-hover: #213a63;
+  --primary-text: #2c4a7c;
+  --primary-soft: #e4eaf3;
+  --on-primary: #ffffff;
+  --accent: #b23a2a;
+  --gold: #7d6428;
+  --danger: #b3261e;
+  --danger-soft: #fbe9e7;
+  --shadow: 0 8px 24px rgb(24 34 51 / 14%);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family:
+    system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP",
+    sans-serif;
+  line-height: 1.55;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--primary-text);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.icon {
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+
+.app {
+  min-height: 100dvh;
+}
+
+/* 上部バー: 小さなアイコン操作だけ。固定しても本文と重ならないよう
+   stickyにして場所を確保する。 */
+.appbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: calc(64px + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) 16px 0;
+  background: var(--bg);
+}
+
+.appbar-left,
+.appbar-right {
+  display: flex;
+  gap: 8px;
+}
+
+.icon-button {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+@media (hover: hover) {
+  .icon-button:hover {
+    background: var(--surface-raised);
+  }
+}
+
+.icon-button.active {
+  background: var(--primary-soft);
+  color: var(--primary-text);
+}
+
+.main {
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 0 24px 48px;
+}
+
+/* ホーム: 見出しと入力欄だけ。余白そのものが画面の主役。 */
+.home {
+  padding-top: 10dvh;
+}
+
+.app-title {
+  margin: 0;
+  font-size: 2.75rem;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.app-subtitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 8px 0 0;
+  color: var(--muted);
+}
+
+.mock-chip {
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--gold);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.url-field {
+  width: 100%;
+  min-height: 64px;
+  margin-top: 40px;
+  padding: 16px 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+  font-size: 1.05rem;
+}
+
+.url-field::placeholder {
+  color: var(--muted);
+}
+
+.url-field:focus {
+  border-color: var(--primary-text);
+  outline: none;
+  box-shadow: 0 0 0 2px var(--primary-text);
+}
+
+.url-field[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.text-input:focus,
+.number-input:focus,
+.select-input:focus {
+  border-color: var(--primary-text);
+}
+
+.home-hint {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.6;
+}
+
+/* エラーは理由と次の手（再試行）をセットで出す。 */
+.error-panel {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--danger-soft);
+}
+
+.error {
+  margin: 0;
+  color: var(--danger);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.error-guidance {
+  margin: 8px 0 0;
+  color: var(--text);
+  font-size: 0.92rem;
+  line-height: 1.6;
+}
+
+.error-panel .button {
+  margin-top: 16px;
+  background: var(--surface);
+}
+
+/* 取得中は回る印と経過秒数で、固まっていないことを見せる。 */
+.fetching-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 16px;
+  padding: 8px 8px 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.spinner {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 2px solid var(--border);
+  border-top-color: var(--primary-text);
+  border-radius: 999px;
+  animation: spinner-turn 900ms linear infinite;
+}
+
+@keyframes spinner-turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.fetching-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fetching-panel .button {
+  min-height: 48px;
+}
+
+/* 右下のボタン: 貼り付けとダウンロード。 */
+.fab-stack {
+  position: fixed;
+  right: calc(24px + env(safe-area-inset-right));
+  bottom: calc(24px + env(safe-area-inset-bottom));
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 16px;
+}
+
+/* アイコンだけでは役割が伝わりにくいため、短い文字を付ける。 */
+.fab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 56px;
+  height: 56px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 16px;
+  cursor: pointer;
+  font-weight: 700;
+  box-shadow: var(--shadow);
+  transition: background-color 120ms ease;
+}
+
+.fab .icon {
+  width: 26px;
+  height: 26px;
+}
+
+.fab.primary {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.fab.secondary {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+@media (hover: hover) {
+  .fab.primary:hover:not(:disabled) {
+    background: var(--primary-hover);
+  }
+
+  .fab.secondary:hover {
+    background: var(--primary-soft);
+  }
+}
+
+.fab:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.fab.busy .icon {
+  animation: fab-pulse 900ms ease-in-out infinite alternate;
+}
+
+@keyframes fab-pulse {
+  from {
+    opacity: 0.45;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* 通知は下部に静かに出す。右下ボタンとは重ならない幅に収める。 */
+.snackbar {
+  position: fixed;
+  left: calc(24px + env(safe-area-inset-left));
+  bottom: calc(24px + env(safe-area-inset-bottom));
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(520px, calc(100vw - 48px));
+  margin: 0;
+  padding: 8px 8px 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow);
+  animation: snackbar-enter var(--motion-enter) both;
+}
+
+.snackbar-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.snackbar-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .snackbar-close:hover {
+    background: var(--primary-soft);
+    color: var(--text);
+  }
+}
+
+@keyframes snackbar-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 下から出るシート: 画質選択はここで完結する。 */
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgb(0 0 0 / 55%);
+  animation: backdrop-enter 160ms ease-out both;
+}
+
+@keyframes backdrop-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.sheet {
+  width: 100%;
+  max-width: 640px;
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 24px 0;
+  border-radius: 24px 24px 0 0;
+  background: var(--surface);
+  animation: sheet-enter var(--motion-enter) both;
+}
+
+/* 主ボタンはシートの下に留め、長い一覧でも常に見えるようにする。 */
+.sheet-footer {
+  position: sticky;
+  bottom: 0;
+  margin-top: 24px;
+  padding: 16px 0 calc(16px + env(safe-area-inset-bottom));
+  background: var(--surface);
+}
+
+.sheet-footer .button.wide {
+  margin-top: 0;
+}
+
+.sheet-footer-hint {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 0.88rem;
+  text-align: center;
+}
+
+@keyframes sheet-enter {
+  from {
+    transform: translateY(24px);
+    opacity: 0.6;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+.sheet-handle {
+  width: 40px;
+  height: 4px;
+  margin: 8px auto 16px;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.sheet-media {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.sheet-thumb {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 112px;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--primary-soft);
+  color: var(--primary-text);
+}
+
+.thumbnail-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.sheet-play {
+  display: grid;
+  place-items: center;
+}
+
+.sheet-media-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sheet-media-text h2 {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 1.05rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+.sheet-media-text p {
+  display: -webkit-box;
+  margin: 4px 0 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.sheet .icon-button {
+  flex: none;
+  margin: -8px -12px 0 0;
+}
+
+/* プレイリスト一覧: 件数と選択状態を常に見せ、一覧だけをスクロールさせる。 */
+.playlist-section {
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.playlist-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
+}
+
+.playlist-header h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.playlist-count {
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.playlist-actions {
+  display: flex;
+  gap: 8px;
+  margin: 4px -12px 0;
+}
+
+.text-button {
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--primary-text);
+  cursor: pointer;
+  font-weight: 700;
+}
+
+@media (hover: hover) {
+  .text-button:hover {
+    background: var(--primary-soft);
+  }
+}
+
+.playlist-list {
+  max-height: 320px;
+  margin: 0 -16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.playlist-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 8px 16px;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .playlist-row:hover {
+    background: var(--surface-raised);
+  }
+}
+
+.playlist-row:has(.playlist-check:not(:checked)) .playlist-text,
+.playlist-row:has(.playlist-check:not(:checked)) .playlist-index {
+  opacity: 0.55;
+}
+
+/* 見た目は24pxの四角、押せる範囲は44pxにする。 */
+.playlist-check {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin: 0 -6px;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.playlist-check::before {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 24px;
+  height: 24px;
+  border: 2px solid var(--border);
+  border-radius: 6px;
+  content: "";
+  transform: translate(-50%, -50%);
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.playlist-check:checked::before {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+.playlist-check:checked::after {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  color: #ffffff;
+  content: "✓";
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1;
+  transform: translate(-50%, -50%);
+}
+
+.playlist-index {
+  flex: none;
+  min-width: 2ch;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.playlist-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.playlist-title {
+  display: -webkit-box;
+  overflow: hidden;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.playlist-meta {
+  color: var(--muted);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+
+/* 選択行: 画質とダウンローダーで共通。選んだ行だけ面が変わる。
+   左右へ少しはみ出させ、文字の左端を周りの行とそろえる。 */
+.quality-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 24px -16px 0;
+}
+
+.choice-group {
+  border-top: 0;
+}
+
+/* 設定画面は内容を16px内側にそろえ、選択行の面と区切り線の
+   幅が食い違わないようにする。 */
+.settings-page .section-label,
+.settings-page .hint {
+  padding-right: 16px;
+  padding-left: 16px;
+}
+
+.settings-page .setting-row,
+.settings-page .toggle-row {
+  padding-right: 16px;
+  padding-left: 16px;
+}
+
+.settings-page .button.wide.settings-save {
+  width: calc(100% - 32px);
+  margin-left: 16px;
+}
+
+.choice-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  min-height: 56px;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+@media (hover: hover) {
+  .choice-row:hover:not(:disabled) {
+    background: var(--surface-raised);
+  }
+}
+
+.choice-row.selected {
+  background: var(--primary-soft);
+}
+
+.choice-row:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.choice-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.choice-label {
+  font-weight: 700;
+}
+
+.choice-description {
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+.choice-size {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.choice-check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  color: var(--primary-text);
+  opacity: 0;
+}
+
+.choice-row.selected .choice-check {
+  opacity: 1;
+}
+
+/* 候補タイトルは長くても2行で収め、形式と大きさを押し出さない。 */
+.candidate-title {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.candidate-list .choice-row {
+  min-height: 64px;
+}
+
+.sheet-toggles {
+  margin-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.format-details {
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.format-details summary {
+  min-height: 48px;
+  padding: 12px 0;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.format-details ul {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.format-details li {
+  display: flex;
+  gap: 16px;
+  padding: 4px 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.format-details li span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.format-details li span:first-child {
+  flex: 1 1 auto;
+  color: var(--text);
+}
+
+.format-id {
+  opacity: 0.7;
+}
+
+/* ボタン */
+.button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 8px 24px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  cursor: pointer;
+  font-weight: 700;
+  transition: background-color 120ms ease;
+}
+
+.button.primary {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.button.secondary {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--primary-text);
+}
+
+.button.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+@media (hover: hover) {
+  .button.primary:hover:not(:disabled) {
+    background: var(--primary-hover);
+  }
+
+  .button.secondary:hover:not(:disabled) {
+    background: var(--primary-soft);
+  }
+}
+
+.button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.button.wide {
+  width: 100%;
+  margin-top: 24px;
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 32px;
+}
+
+/* 通常ページ（ダウンロード・履歴・設定） */
+.page {
+  padding-top: 24px;
+  animation: page-enter var(--motion-enter) both;
+}
+
+@keyframes page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.page-title {
+  margin: 0 0 24px;
+  font-size: 2rem;
+  font-weight: 650;
+}
+
+.job-title {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 1.1rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.big-percent {
+  margin: 24px 0 0;
+  font-size: 3rem;
+  font-weight: 650;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-track {
+  height: 6px;
+  margin-top: 16px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-raised);
+}
+
+.progress-bar {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--primary-text);
+  /* 読み取る情報なので、装飾の動きは付けず短い追従だけにする。 */
+  transition: width 160ms linear;
+}
+
+.stat-list {
+  margin: 32px 0 0;
+  border-top: 1px solid var(--border);
+}
+
+.stat-list div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.stat-list dt {
+  flex: none;
+  color: var(--muted);
+}
+
+.stat-list dd {
+  min-width: 0;
+  margin: 0;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.hint {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* 標準へ戻した知らせは、消える通知とは別に画面へ残す。 */
+.fallback-panel {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.fallback-panel strong {
+  color: var(--gold);
+}
+
+.fallback-panel p {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.empty-state {
+  margin: 48px 0 0;
+  color: var(--muted);
+  text-align: center;
+}
+
+.empty-state p {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.empty-state .button {
+  margin-top: 24px;
+}
+
+/* 履歴: カードにせず、区切り線だけのリストにする。 */
+.history-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+
+.history-list.empty {
+  border-top: 0;
+}
+
+.history-item {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 80px;
+}
+
+.history-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-text);
+}
+
+.history-icon.failed {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.history-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.history-body strong {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+/* 日時・種類・大きさは途中で切らず、まとまりごと折り返す。 */
+.history-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.history-meta span {
+  white-space: nowrap;
+}
+
+.history-meta span + span::before {
+  margin-right: 8px;
+  content: "・";
+}
+
+.status-text {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+
+.status-text.failed {
+  color: var(--danger);
+}
+
+/* 設定: 見出しと区切り線だけのリスト。 */
+.section-label {
+  margin: 40px 0 8px;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.section-label:first-of-type {
+  margin-top: 0;
+}
+
+.setting-rows {
+  border-top: 1px solid var(--border);
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 64px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.setting-row.column {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.setting-label {
+  display: flex;
+  flex-direction: column;
+  font-weight: 700;
+}
+
+.setting-label small {
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 400;
+}
+
+.text-input {
+  width: 100%;
+  min-height: 52px;
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+}
+
+.number-input {
+  flex: none;
+  width: 104px;
+  min-height: 48px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.select-input {
+  flex: none;
+  min-height: 48px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* 使えない設定は、押せないことが分かる見た目にする。 */
+.number-input:disabled {
+  background: var(--surface);
+  color: var(--muted);
+  opacity: 0.65;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 64px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.sheet-toggles .toggle-row:last-child {
+  border-bottom: 0;
+}
+
+.toggle-text {
+  display: flex;
+  flex-direction: column;
+}
+
+.toggle-label {
+  font-weight: 700;
+}
+
+.toggle-description {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* 見た目は52x32のつまみ、押せる範囲は高さ44pxにする。 */
+.switch {
+  position: relative;
+  appearance: none;
+  flex: none;
+  width: 52px;
+  height: 44px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.switch::before {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 52px;
+  height: 32px;
+  border: 2px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-raised);
+  content: "";
+  transform: translateY(-50%);
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease;
+}
+
+.switch::after {
+  position: absolute;
+  top: 50%;
+  left: 6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--muted);
+  content: "";
+  transform: translateY(-50%);
+  transition:
+    transform 160ms ease,
+    background-color 160ms ease;
+}
+
+.switch:checked::before {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+.switch:checked::after {
+  background: #ffffff;
+  transform: translate(20px, -50%);
+}
+
+@media (min-width: 761px) {
+  .home {
+    padding-top: 14dvh;
+  }
+
+  .app-title {
+    font-size: 3.25rem;
+  }
+
+  .sheet {
+    margin-bottom: 24px;
+    border-radius: 24px;
+  }
+
+  .fab-stack {
+    right: 32px;
+    bottom: 32px;
+  }
+
+  /* PC幅では保存ボタンを横いっぱいの帯にしない。 */
+  .button.wide.settings-save {
+    width: auto;
+    min-width: 240px;
+  }
+}
+
+@media (max-width: 760px) {
+  .main {
+    padding: 0 20px 40px;
+  }
+
+  .home {
+    padding-top: 8dvh;
+  }
+
+  .app-title {
+    font-size: 2.5rem;
+  }
+
+  .sheet-thumb {
+    width: 96px;
+  }
+
+  .sheet {
+    padding-right: 20px;
+    padding-left: 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page,
+  .sheet,
+  .sheet-backdrop,
+  .snackbar {
+    animation: none;
+  }
+
+  .fab.busy .icon {
+    animation: none;
+  }
+
+  /* 取得中の印は、回転を止めて静止した輪にする。 */
+  .spinner {
+    animation: none;
+  }
+
+  .progress-bar,
+  .switch::before,
+  .switch::after,
+  .playlist-check::before,
+  .button,
+  .icon-button,
+  .choice-row,
+  .fab {
+    transition: none;
+  }
+}
+
+/* アプリ更新の知らせ。控えめな面で、本文の先頭に置く。 */
+.update-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  margin: 16px 0 8px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.update-text {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.update-text strong {
+  overflow-wrap: anywhere;
+}
+
+.update-notes,
+.update-guidance {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.update-progress {
+  margin-top: 12px;
+}
+
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.update-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 16px 16px 0;
+}
+
+.settings-page .hint.update-message {
+  color: var(--text);
+}
