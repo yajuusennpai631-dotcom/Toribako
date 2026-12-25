@@ -1,0 +1,20 @@
+[package]
+name = "seal-rust-cli"
+version = "0.1.6"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line prototype for the Seal Rust reimplementation"
+
+[[bin]]
+name = "seal-rust"
+path = "src/main.rs"
+
+[dependencies]
+seal-rust-core = { path = "../core", features = ["direct-download"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
